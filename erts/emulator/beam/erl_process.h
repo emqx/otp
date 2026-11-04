@@ -2127,6 +2127,7 @@ void erts_init_process(int, int, int);
 Eterm erts_process_state2status(erts_aint32_t);
 Eterm erts_process_status(Process *, Eterm);
 Uint erts_run_queues_len(Uint *, int, int, int);
+int erts_run_queues_busy(ErtsSchedulerData *);
 void erts_add_to_runq(Process *);
 Eterm erts_bound_schedulers_term(Process *c_p);
 Eterm erts_get_cpu_topology_term(Process *c_p, Eterm which);

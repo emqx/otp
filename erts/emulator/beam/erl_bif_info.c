@@ -4209,6 +4209,9 @@ BIF_RETTYPE statistics_1(BIF_ALIST_1)
         b2 = erts_bld_monotonic_time(&hp, NULL, u2);
 	res = TUPLE2(hp, b1, b2);
 	BIF_RET(res);
+    } else if (BIF_ARG_1 == am_run_queue_busy) {
+        BIF_RET(erts_run_queues_busy(erts_proc_sched_data(BIF_P))
+                ? am_true : am_false);
     } else if (BIF_ARG_1 ==  am_run_queue) {
 	res = erts_run_queues_len(NULL, 1, 0, 0);
 	BIF_RET(make_small(res));

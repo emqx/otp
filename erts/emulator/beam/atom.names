@@ -637,6 +637,7 @@ atom return_trace
 atom reuse
 atom run_process
 atom run_queue
+atom run_queue_busy
 atom run_queue_lengths
 atom run_queue_lengths_all
 atom runnable

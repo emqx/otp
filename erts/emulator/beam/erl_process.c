@@ -9273,6 +9273,35 @@ run_queues_len_aux(ErtsRunQueue *rq, Uint *tot_len, Uint *qlen, int *ip, int inc
     *tot_len += (Uint) rq_len;
 }
 
+int
+erts_run_queues_busy(ErtsSchedulerData *esdp)
+{
+    ErtsRunQueue *local = esdp->run_queue;
+    int ix;
+
+    ASSERT(!ERTS_SCHEDULER_IS_DIRTY(esdp));
+
+    /*
+     * Check the caller's queue first: under load we can often return without
+     * reading another scheduler's cache line. Include queued processes, ports,
+     * and miscellaneous work. Exclude the currently executing process and
+     * both dirty run queues.
+     *
+     * Note: non-blocking atomic reads do not provide a consistent snapshot.
+     */
+    if (!ERTS_IS_RUNQ_EMPTY_FLGS(ERTS_RUNQ_FLGS_GET_NOB(local)))
+        return 1;
+
+    for (ix = 0; ix < erts_no_run_queues; ix++) {
+        ErtsRunQueue *rq = ERTS_RUNQ_IX(ix);
+        if (rq != local
+            && !ERTS_IS_RUNQ_EMPTY_FLGS(ERTS_RUNQ_FLGS_GET_NOB(rq)))
+            return 1;
+    }
+
+    return 0;
+}
+
 Uint
 erts_run_queues_len(Uint *qlen, int atomic_queues_read, int incl_active_sched,
                     int incl_dirty_io)

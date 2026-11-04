@@ -8910,6 +8910,21 @@ The possible flags are:
   especially when a large amount of schedulers is used.
 
 - ```erlang
+  statistics(run_queue_busy) -> boolean()
+  ```
+  {: #statistics_run_queue_busy }
+
+  Returns `true` if queued work is observed on any normal scheduler run queue,
+  and `false` if no queued work is observed. Queued work includes processes,
+  ports, and miscellaneous runtime operations. Currently executing work and the
+  dirty scheduler run queues are excluded.
+
+  This is a lightweight heuristic for assessing run queue load: information
+  does not necessarily represent a consistent snapshot. A result of `false`
+  does not guarantee spare scheduler capacity: schedulers can be executing work
+  with empty queues, and new work can arrive at any time.
+
+- ```erlang
   statistics(run_queue_lengths) -> [non_neg_integer()]
   ```
   {: #statistics_run_queue_lengths }
@@ -9230,6 +9245,7 @@ The possible flags are:
       Total_Reductions :: non_neg_integer(),
       Reductions_Since_Last_Call :: non_neg_integer();
                 (run_queue) -> non_neg_integer();
+                (run_queue_busy) -> boolean();
                 (run_queue_lengths) -> [RunQueueLength] when
       RunQueueLength :: non_neg_integer();
                 (run_queue_lengths_all) -> [RunQueueLength] when

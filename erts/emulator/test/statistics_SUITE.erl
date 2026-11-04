@@ -31,7 +31,8 @@
          runtime_sanity/1,
          runtime_zero_diff/1,
 	 runtime_update/1, runtime_diff/1,
-	 run_queue_one/1,
+	 run_queue_one/1, run_queue_busy/1,
+         run_queue_busy_dirty/1,
 	 scheduler_wall_time/1,
          scheduler_wall_time_all/1,
          msb_scheduler_wall_time/1,
@@ -40,7 +41,7 @@
 
 %% Internal exports.
 
--export([hog/1]).
+-export([hog/1, run_queue_busy_test/1]).
 
 -include_lib("common_test/include/ct.hrl").
 
@@ -62,7 +63,8 @@ groups() ->
       [wall_clock_sanity, wall_clock_zero_diff, wall_clock_update]},
      {runtime, [],
       [runtime_sanity, runtime_zero_diff, runtime_update, runtime_diff]},
-     {run_queue, [], [run_queue_one]}].
+     {run_queue, [], [run_queue_one, run_queue_busy,
+                     run_queue_busy_dirty]}].
 
 init_per_testcase(msacc, Config) ->
     try erlang:statistics(microstate_accounting) of
@@ -302,6 +304,87 @@ run_queue_one_test(Config) when is_list(Config) ->
         Other -> ct:fail({unexpected,Other})
     end,
     ok.
+
+run_queue_busy(Config) when is_list(Config) ->
+    run_queue_busy_peer(?FUNCTION_NAME).
+
+run_queue_busy_dirty(Config) when is_list(Config) ->
+    run_queue_busy_peer(?FUNCTION_NAME).
+
+run_queue_busy_peer(TestCase) ->
+    %% Isolate run queue observations from the test runner.
+    %% Keep two schedulers offline, to exercise scanning beyond the online queues.
+    {ok, Peer, _} = peer:start_link(
+                      #{connection => standard_io,
+                        args => ["+S", "4:2", "+SDcpu", "1", "+SDio", "1",
+                                 "-pa", filename:dirname(code:which(?MODULE))]}),
+    try
+        ok = peer:call(Peer, ?MODULE, run_queue_busy_test, [TestCase])
+    after
+        peer:stop(Peer)
+    end.
+
+run_queue_busy_test(run_queue_busy) ->
+    process_flag(scheduler, 1),
+    process_flag(priority, high),
+    wait_run_queue_busy(false),
+
+    %% A lower-priority process cannot execute on our scheduler while we run.
+    Local = spawn_opt(fun tok_loop/0, [link, {scheduler, 1}, {priority, low}]),
+    true = statistics(run_queue_busy),
+    unlink_kill(Local),
+    wait_run_queue_busy(false),
+
+    %% Executing process is not queued work.
+    %% Keep scheduler 2 busy so that a subsequently queued low-priority process
+    %% cannot run there.
+    Self = self(),
+    Running = spawn_opt(fun () -> Self ! running, tok_loop() end,
+                        [link, {scheduler, 2}, {priority, high}]),
+    receive running -> ok end,
+    wait_run_queue_busy(false),
+    Remote = spawn_opt(fun tok_loop/0,
+                       [link, {scheduler, 2}, {priority, low}]),
+    true = statistics(run_queue_busy),
+    unlink_kill(Remote),
+    unlink_kill(Running),
+    wait_run_queue_busy(false);
+
+run_queue_busy_test(run_queue_busy_dirty) ->
+    %% An occupied dirty CPU scheduler and a dirty CPU backlog do not count.
+    Self = self(),
+    %% alive_waitexiting sends {alive, Pid} and occupies the dirty scheduler
+    %% until the process starts exiting. With one dirty CPU scheduler, the
+    %% second worker stays queued behind the first.
+    WaitExiting = fun () -> erts_debug:dirty_cpu(alive_waitexiting, Self) end,
+    Dirty = spawn_link(WaitExiting),
+    _Queued = spawn_link(WaitExiting),
+    receive {alive, Dirty} -> ok end,
+    wait_until(
+      fun () -> lists:last(statistics(run_queue_lengths)) > 0 end),
+    wait_run_queue_busy(false),
+    true = lists:last(statistics(run_queue_lengths)) > 0,
+    ok.
+
+unlink_kill(Pid) ->
+    unlink(Pid),
+    exit(Pid, kill).
+
+wait_run_queue_busy(Expected) when is_boolean(Expected) ->
+    wait_until(fun () -> statistics(run_queue_busy) =:= Expected end).
+
+wait_until(Predicate) ->
+    wait_until(Predicate, 1000).
+
+wait_until(Predicate, Attempts) when Attempts > 0 ->
+    case Predicate() of
+        true -> ok;
+        false ->
+            receive after 1 -> ok end,
+            wait_until(Predicate, Attempts - 1)
+    end;
+wait_until(_, 0) ->
+    ct:fail(wait_until_timeout).
 
 %% CPU-bound process, going at low priority.  It will always be ready
 %% to run.
