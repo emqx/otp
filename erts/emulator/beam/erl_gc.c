@@ -685,6 +685,19 @@ get_orig_heap(Process *p, Eterm **p_htop, Eterm **p_high_water) {
     return aheap;
 }
 
+/* Used words in the young heap, excluding stack and heap fragments. */
+Uint
+erts_heap_used(Process *p)
+{
+    Eterm *heap = HEAP_START(p);
+    Eterm *htop = HEAP_TOP(p);
+
+    if (p->abandoned_heap)
+        heap = get_orig_heap(p, &htop, NULL);
+
+    return htop - heap;
+}
+
 static ERTS_INLINE void
 check_for_possibly_long_gc(Process *p, Uint ygen_usage)
 {
@@ -3647,7 +3660,7 @@ erts_process_gc_info(Process *p, Uint *sizep, Eterm **hpp,
         HIGH_WATER(p) - HEAP_START(p),
         STACK_START(p) - p->stop,
         OLD_HEAP(p) ? OLD_HTOP(p) - OLD_HEAP(p) : 0,
-        HEAP_TOP(p) - HEAP_START(p),
+        erts_heap_used(p),
         MSO(p).overhead,
         p->bin_vheap_sz,
         p->bin_old_vheap,
@@ -3665,7 +3678,6 @@ erts_process_gc_info(Process *p, Uint *sizep, Eterm **hpp,
         heap = get_orig_heap(p, &htop, &high_water);
 
         values[3] = high_water - heap;
-        values[6] = htop - heap;
     }
 
     if (p->sig_qs.flags & FS_ON_HEAP_MSGQ) {

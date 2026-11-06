@@ -8189,6 +8189,7 @@ process_flag(_Flag, _Value) ->
       garbage_collection_info |
       group_leader |
       heap_size |
+      heap_used |
       initial_call |
       links |
       label |
@@ -8201,6 +8202,8 @@ process_flag(_Flag, _Value) ->
       monitored_by |
       monitors |
       message_queue_data |
+      old_heap_size |
+      old_heap_used |
       parent |
       priority |
       priority_messages |
@@ -8235,6 +8238,7 @@ process_flag(_Flag, _Value) ->
       {garbage_collection_info, GCInfo :: [{atom(),non_neg_integer()}]} |
       {group_leader, GroupLeader :: pid()} |
       {heap_size, Size :: non_neg_integer()} |
+      {heap_used, Used :: non_neg_integer()} |
       {initial_call, mfa()} |
       {links, PidsAndPorts :: [pid() | port()]} |
       {label, term()} |
@@ -8250,6 +8254,8 @@ process_flag(_Flag, _Value) ->
        Monitors :: [{process | port, Pid :: pid() | port() |
                                      {RegName :: atom(), Node :: node()}}]} |
       {message_queue_data, MQD :: message_queue_data()} |
+      {old_heap_size, Size :: non_neg_integer()} |
+      {old_heap_used, Used :: non_neg_integer()} |
       {parent, pid() | undefined} |
       {priority, Level :: priority_level()} |
       {priority_messages, Enabled :: boolean()} |
@@ -8367,6 +8373,21 @@ Valid `InfoTuple`s with corresponding `Item`s:
   generation of the process. This generation includes the process stack. This
   information is highly implementation-dependent, and can change if the
   implementation changes.
+
+- **`{heap_used, Used}`** - `Used` is the number of used words in the youngest
+  heap generation, excluding the stack, free space, and separate heap fragments.
+  If garbage collection is delayed and the heap is abandoned, only usage in
+  the original heap is counted. Allocations in the temporary replacement
+  fragment are excluded.
+  It corresponds to `heap_size` in `garbage_collection_info`.
+
+- **`{old_heap_size, Size}`** - `Size` is the allocated size of the old heap
+  generation in words, including free space, or zero if there is no old heap.
+  It corresponds to `old_heap_block_size` in `garbage_collection_info`.
+
+- **`{old_heap_used, Used}`** - `Used` is the number of used words in the old heap
+  generation, or zero if there is no old heap. It corresponds to `old_heap_size`
+  in `garbage_collection_info`.
 
 - **`{initial_call, {Module, Function, Arity}}`** - `Module`, `Function`,
   `Arity` is the initial function call with which the process was spawned.

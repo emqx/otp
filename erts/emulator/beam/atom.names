@@ -357,6 +357,7 @@ atom handle
 atom have_dt_utag
 atom heap_block_size
 atom heap_size
+atom heap_used
 atom heap_sizes
 atom heap_type
 atom heart_port
@@ -540,6 +541,7 @@ atom offset
 atom ok
 atom old_heap_block_size
 atom old_heap_size
+atom old_heap_used
 atom on_heap
 atom on_load
 atom open

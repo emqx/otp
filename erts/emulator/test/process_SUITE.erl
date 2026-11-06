@@ -48,6 +48,8 @@
 	 process_info_lock_reschedule2/1,
 	 process_info_lock_reschedule3/1,
          process_info_garbage_collection/1,
+         process_info_heap_usage/1,
+         process_info_heap_usage_self/1,
          process_info_parent/1,
          process_info_smoke_all/1,
          process_info_status_handled_signal/1,
@@ -181,6 +183,7 @@ groups() ->
        process_info_lock_reschedule2,
        process_info_lock_reschedule3,
        process_info_garbage_collection,
+       process_info_heap_usage,
        process_info_parent,
        process_info_smoke_all,
        process_info_status_handled_signal,
@@ -1195,6 +1198,72 @@ process_info_garbage_collection(_Config) ->
 
     ok.
 
+%% The standalone counters must agree with GC info without scanning a mailbox.
+process_info_heap_usage(_Config) ->
+    AIS = erts_debug:set_internal_state(available_internal_state, true),
+    Parent = self(),
+    Pid = spawn_link(fun() ->
+                             process_flag(fullsweep_after, 65535),
+                             put(live, lists:seq(1, 1000)),
+                             garbage_collect(),
+                             Parent ! {self(), ready},
+                             receive promote -> ok end,
+                             erlang:garbage_collect(self(), [{type, minor}]),
+                             erlang:garbage_collect(self(), [{type, minor}]),
+                             Parent ! {self(), promoted},
+                             receive abandon -> ok end,
+                             %% Allocate past capacity with GC disabled to
+                             %% exercise abandoned-heap accounting.
+                             true = erts_debug:set_internal_state(gc_state, false),
+                             put(extra_live, lists:seq(1, 100000)),
+                             Parent ! {self(), abandoned},
+                             receive stop -> ok end
+                     end),
+    Items = [heap_used, old_heap_size, old_heap_used, garbage_collection_info],
+
+    receive {Pid, ready} -> ok end,
+    [{heap_used, Used0}, {old_heap_size, 0}, {old_heap_used, 0},
+     {garbage_collection_info, GC0}] = process_info(Pid, Items),
+    ?assertEqual({gv(heap_size, GC0), gv(old_heap_block_size, GC0),
+                  gv(old_heap_size, GC0)},
+                 {Used0, 0, 0}),
+
+    Pid ! promote,
+    receive {Pid, promoted} -> ok end,
+    [{heap_used, Used1}, {old_heap_size, OldSize1}, {old_heap_used, OldUsed1},
+     {garbage_collection_info, GC1}] = process_info(Pid, Items),
+    ?assert(OldUsed1 >= 2000),
+    ?assertEqual({gv(heap_size, GC1), gv(old_heap_block_size, GC1),
+                  gv(old_heap_size, GC1)},
+                 {Used1, OldSize1, OldUsed1}),
+
+    Pid ! abandon,
+    receive {Pid, abandoned} -> ok end,
+    [{heap_used, Used2}, {old_heap_size, OldSize2}, {old_heap_used, OldUsed2},
+     {garbage_collection_info, GC2}] = process_info(Pid, Items),
+    ?assertEqual({gv(heap_size, GC2), gv(old_heap_block_size, GC2),
+                  gv(old_heap_size, GC2)},
+                 {Used2, OldSize2, OldUsed2}),
+
+    Pid ! stop,
+    erts_debug:set_internal_state(available_internal_state, AIS),
+    ok.
+
+process_info_heap_usage_self(_Config) ->
+    Parent = self(),
+    Pid = spawn_opt(
+            fun() ->
+                    {heap_used, Before} = process_info(self(), heap_used),
+                    put(live, lists:seq(1, 1000)),
+                    {heap_used, After} = process_info(self(), heap_used),
+                    [{heap_size, Size}, {heap_used, Used}] =
+                        process_info(self(), [heap_size, heap_used]),
+                    ?assert(After >= Before + 2000),
+                    ?assert(Used >= After andalso Used < Size div 2),
+                    Parent ! {self(), done}
+            end, [link, {min_heap_size, 100000}]),
+    receive {Pid, done} -> ok end.
+
 gv(Key,List) ->
     proplists:get_value(Key,List).
 
@@ -1254,6 +1323,9 @@ process_info_smoke_all(Config) when is_list(Config) ->
                     trap_exit,
                     error_handler,
                     heap_size,
+                    heap_used,
+                    old_heap_size,
+                    old_heap_used,
                     stack_size,
                     memory,
                     garbage_collection,

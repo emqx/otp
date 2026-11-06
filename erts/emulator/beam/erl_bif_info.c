@@ -797,6 +797,9 @@ collect_one_suspend_monitor(ErtsMonitor *mon, void *vsmicp, Sint reds)
 #define ERTS_PI_IX_DICTIONARY_LOOKUP                    38
 #define ERTS_PI_IX_LABEL                                39
 #define ERTS_PI_IX_PRIORITY_MESSAGES                    40
+#define ERTS_PI_IX_HEAP_USED                            41
+#define ERTS_PI_IX_OLD_HEAP_SIZE                        42
+#define ERTS_PI_IX_OLD_HEAP_USED                        43
 
 #define ERTS_PI_UNRESERVE(RS, SZ) \
     (ASSERT((RS) >= (SZ)), (RS) -= (SZ))
@@ -850,7 +853,10 @@ static ErtsProcessInfoArgs pi_args[] = {
     {am_async_dist, 0, 0, ERTS_PROC_LOCK_MAIN},
     {am_dictionary, 3, ERTS_PI_FLAG_FORCE_SIG_SEND|ERTS_PI_FLAG_KEY_TUPLE2, ERTS_PROC_LOCK_MAIN},
     {am_label, 0, ERTS_PI_FLAG_FORCE_SIG_SEND, ERTS_PROC_LOCK_MAIN},
-    {am_priority_messages, 0, 0, ERTS_PROC_LOCK_MAIN}
+    {am_priority_messages, 0, 0, ERTS_PROC_LOCK_MAIN},
+    {am_heap_used, 0, 0, ERTS_PROC_LOCK_MAIN},
+    {am_old_heap_size, 0, 0, ERTS_PROC_LOCK_MAIN},
+    {am_old_heap_used, 0, 0, ERTS_PROC_LOCK_MAIN}
 };
 
 #define ERTS_PI_ARGS ((int) (sizeof(pi_args)/sizeof(pi_args[0])))
@@ -987,6 +993,12 @@ pi_arg2ix(Eterm arg, Eterm *extrap)
         return ERTS_PI_IX_LABEL;
     case am_priority_messages:
         return ERTS_PI_IX_PRIORITY_MESSAGES;
+    case am_heap_used:
+        return ERTS_PI_IX_HEAP_USED;
+    case am_old_heap_size:
+        return ERTS_PI_IX_OLD_HEAP_SIZE;
+    case am_old_heap_used:
+        return ERTS_PI_IX_OLD_HEAP_USED;
     default:
         if (is_tuple_arity(arg, 2)) {
             Eterm *tpl = tuple_val(arg);
@@ -1984,6 +1996,38 @@ process_info_aux(Process *c_p,
         hp = erts_produce_heap(hfact, hsz, reserve_size);
 	res = erts_bld_uint(&hp, NULL, HEAP_SIZE(rp));
 	break;
+    }
+
+    case ERTS_PI_IX_HEAP_USED:
+    case ERTS_PI_IX_OLD_HEAP_SIZE:
+    case ERTS_PI_IX_OLD_HEAP_USED: {
+        Uint words, hsz = 0;
+
+        if (item_ix == ERTS_PI_IX_HEAP_USED) {
+            if (rp->abandoned_heap) {
+                /* Abandoned heap: measure it directly regardless of heap factory. */
+                words = erts_heap_used(rp);
+            }
+            else if (hfact->mode == FACTORY_HALLOC && hfact->p == rp) {
+                /* Heap factory temporarily reserves the free heap. */
+                words = hfact->original_htop - HEAP_START(rp);
+            }
+            else {
+                /* Heap factory is not in use. */
+                words = erts_heap_used(rp);
+            }
+        }
+        else if (!OLD_HEAP(rp))
+            words = 0;
+        else if (item_ix == ERTS_PI_IX_OLD_HEAP_SIZE)
+            words = OLD_HEND(rp) - OLD_HEAP(rp);
+        else
+            words = OLD_HTOP(rp) - OLD_HEAP(rp);
+
+        (void) erts_bld_uint(NULL, &hsz, words);
+        hp = erts_produce_heap(hfact, hsz, reserve_size);
+        res = erts_bld_uint(&hp, NULL, words);
+        break;
     }
 
     case ERTS_PI_IX_FULLSWEEP_AFTER: {
