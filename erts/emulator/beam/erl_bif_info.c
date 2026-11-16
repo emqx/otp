@@ -800,6 +800,7 @@ collect_one_suspend_monitor(ErtsMonitor *mon, void *vsmicp, Sint reds)
 #define ERTS_PI_IX_HEAP_USED                            41
 #define ERTS_PI_IX_OLD_HEAP_SIZE                        42
 #define ERTS_PI_IX_OLD_HEAP_USED                        43
+#define ERTS_PI_IX_MINOR_GCS                            44
 
 #define ERTS_PI_UNRESERVE(RS, SZ) \
     (ASSERT((RS) >= (SZ)), (RS) -= (SZ))
@@ -856,7 +857,8 @@ static ErtsProcessInfoArgs pi_args[] = {
     {am_priority_messages, 0, 0, ERTS_PROC_LOCK_MAIN},
     {am_heap_used, 0, 0, ERTS_PROC_LOCK_MAIN},
     {am_old_heap_size, 0, 0, ERTS_PROC_LOCK_MAIN},
-    {am_old_heap_used, 0, 0, ERTS_PROC_LOCK_MAIN}
+    {am_old_heap_used, 0, 0, ERTS_PROC_LOCK_MAIN},
+    {am_minor_gcs, 0, 0, ERTS_PROC_LOCK_MAIN}
 };
 
 #define ERTS_PI_ARGS ((int) (sizeof(pi_args)/sizeof(pi_args[0])))
@@ -999,6 +1001,8 @@ pi_arg2ix(Eterm arg, Eterm *extrap)
         return ERTS_PI_IX_OLD_HEAP_SIZE;
     case am_old_heap_used:
         return ERTS_PI_IX_OLD_HEAP_USED;
+    case am_minor_gcs:
+        return ERTS_PI_IX_MINOR_GCS;
     default:
         if (is_tuple_arity(arg, 2)) {
             Eterm *tpl = tuple_val(arg);
@@ -2112,8 +2116,11 @@ process_info_aux(Process *c_p,
 	break;
     }
 
+    case ERTS_PI_IX_MINOR_GCS:
+        res = make_small(GEN_GCS(rp));
+        break;
+
     case ERTS_PI_IX_GARBAGE_COLLECTION: {
-        DECL_AM(minor_gcs);
         Eterm t, mhs_map;
 
         mhs_map = erts_max_heap_size_map(hfact, MAX_HEAP_SIZE_GET(rp),
@@ -2121,7 +2128,7 @@ process_info_aux(Process *c_p,
 
         hp = erts_produce_heap(hfact, 5*(3+2), reserve_size);
 
-	t = TUPLE2(hp, AM_minor_gcs, make_small(GEN_GCS(rp))); hp += 3;
+	t = TUPLE2(hp, am_minor_gcs, make_small(GEN_GCS(rp))); hp += 3;
 	res = CONS(hp, t, NIL); hp += 2;
 	t = TUPLE2(hp, am_fullsweep_after, make_small(MAX_GEN_GCS(rp))); hp += 3;
 	res = CONS(hp, t, res); hp += 2;

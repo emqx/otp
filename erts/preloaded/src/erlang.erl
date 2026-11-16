@@ -8199,6 +8199,7 @@ process_flag(_Flag, _Value) ->
       messages |
       min_heap_size |
       min_bin_vheap_size |
+      minor_gcs |
       monitored_by |
       monitors |
       message_queue_data |
@@ -8248,6 +8249,7 @@ process_flag(_Flag, _Value) ->
       {messages, MessageQueue :: [term()]} |
       {min_heap_size, MinHeapSize :: non_neg_integer()} |
       {min_bin_vheap_size, MinBinVHeapSize :: non_neg_integer()} |
+      {minor_gcs, Count :: non_neg_integer()} |
       {max_heap_size, MaxHeapSize :: max_heap_size()} |
       {monitored_by, MonitoredBy :: [pid() | port() | nif_resource()]} |
       {monitors,
@@ -8373,6 +8375,10 @@ Valid `InfoTuple`s with corresponding `Item`s:
   generation of the process. This generation includes the process stack. This
   information is highly implementation-dependent, and can change if the
   implementation changes.
+
+- **`{minor_gcs, Count}`** - `Count` is the number of minor garbage collections
+  since the last major garbage collection. A major collection resets it to zero.
+  This is the same counter as `minor_gcs` in `garbage_collection`.
 
 - **`{heap_used, Used}`** - `Used` is the number of used words in the youngest
   heap generation, excluding the stack, free space, and separate heap fragments.

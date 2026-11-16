@@ -463,6 +463,7 @@ atom min
 atom min_heap_size
 atom min_bin_vheap_size
 atom minor
+atom minor_gcs
 atom minor_version
 atom Minus='-'
 atom MinusMinus='--'

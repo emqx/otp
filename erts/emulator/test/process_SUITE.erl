@@ -50,6 +50,7 @@
          process_info_garbage_collection/1,
          process_info_heap_usage/1,
          process_info_heap_usage_self/1,
+         process_info_minor_gcs/1,
          process_info_parent/1,
          process_info_smoke_all/1,
          process_info_status_handled_signal/1,
@@ -184,6 +185,8 @@ groups() ->
        process_info_lock_reschedule3,
        process_info_garbage_collection,
        process_info_heap_usage,
+       process_info_heap_usage_self,
+       process_info_minor_gcs,
        process_info_parent,
        process_info_smoke_all,
        process_info_status_handled_signal,
@@ -1264,6 +1267,25 @@ process_info_heap_usage_self(_Config) ->
             end, [link, {min_heap_size, 100000}]),
     receive {Pid, done} -> ok end.
 
+process_info_minor_gcs(_Config) ->
+    Parent = self(),
+    Pid = spawn_opt(
+            fun() ->
+                    put(live, lists:seq(1, 1000)),
+                    garbage_collect(),
+                    {minor_gcs, 0} = process_info(self(), minor_gcs),
+                    erlang:garbage_collect(self(), [{type, minor}]),
+                    {minor_gcs, 1} = process_info(self(), minor_gcs),
+                    erlang:garbage_collect(self(), [{type, minor}]),
+                    [{minor_gcs, 2}, {garbage_collection, GC}] =
+                        process_info(self(), [minor_gcs, garbage_collection]),
+                    ?assertEqual(2, gv(minor_gcs, GC)),
+                    garbage_collect(),
+                    ?assertEqual({minor_gcs, 0}, process_info(self(), minor_gcs)),
+                    Parent ! {self(), done}
+            end, [link, {min_heap_size, 100000}, {fullsweep_after, 65535}]),
+    receive {Pid, done} -> ok end.
+
 gv(Key,List) ->
     proplists:get_value(Key,List).
 
@@ -1329,6 +1351,7 @@ process_info_smoke_all(Config) when is_list(Config) ->
                     stack_size,
                     memory,
                     garbage_collection,
+                    minor_gcs,
                     group_leader,
                     reductions,
                     priority,
