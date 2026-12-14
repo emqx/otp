@@ -796,7 +796,7 @@ packet_baddata_active(Config) when is_list(Config) ->
 						   {packet, cdr} |
 						   ClientOpts]}]),
     receive
-	{Client, {ssl_error, _, {invalid_packet, _}}} ->
+	{Client, {ssl_error, _, {invalid_packet, invalid}}} ->
             ok;
 	Unexpected ->
 	    ct:fail({unexpected, Unexpected})
@@ -831,7 +831,7 @@ packet_baddata_passive(Config) when is_list(Config) ->
 						   ClientOpts]}]),
 
     receive
-	{Client, {error, {invalid_packet, _}}} ->
+	{Client, {error, {invalid_packet, invalid}}} ->
             ok;
 	Unexpected ->
 	    ct:fail({unexpected, Unexpected})
@@ -865,7 +865,7 @@ packet_size_active(Config) when is_list(Config) ->
 						   {packet, 4}, {packet_size, 10} |
 						   ClientOpts]}]),
     receive
-	{Client, {ssl_error, _, {invalid_packet, _}}}->
+	{Client, {ssl_error, _, {invalid_packet, invalid}}} ->
             ok;
 	Unexpected ->
 	    ct:fail({unexpected, Unexpected})
@@ -902,7 +902,7 @@ packet_size_active_setoptsgetopts(Config) when is_list(Config) ->
                                                    {packet, 4} |
 						   ClientOpts]}]),
     receive
-	{Client, {ssl_error, _, {invalid_packet, _}}} ->
+	{Client, {ssl_error, _, {invalid_packet, invalid}}} ->
             ok;
 	Unexpected ->
 	    ct:fail({unexpected, Unexpected})
@@ -938,7 +938,7 @@ packet_size_passive(Config) when is_list(Config) ->
 						   {packet, 4}, {packet_size, 30} |
 						   ClientOpts]}]),
     receive
-	{Client, {error, {invalid_packet, _}}} ->
+	{Client, {error, {invalid_packet, invalid}}} ->
             ok;
 	Unexpected ->
 	    ct:fail({unexpected, Unexpected})
@@ -973,7 +973,7 @@ packet_size_passive_setgetopts(Config) when is_list(Config) ->
 						   {packet, 4} |
 						   ClientOpts]}]),
     receive
-	{Client, {error, {invalid_packet, _}}} ->
+	{Client, {error, {invalid_packet, invalid}}} ->
             ok;
 	Unexpected ->
 	    ct:fail({unexpected, Unexpected})
