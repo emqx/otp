@@ -102,9 +102,12 @@ typedef struct {
  */
 void packet_parser_init(void);
 
+#define PACKET_LENGTH_INVALID_HEADER (-2)
+
 /* Returns > 0 Total packet length.
  *         = 0 Length unknown, need more data.
- *         < 0 Error, invalid format.
+ *         < 0 Framing error.
+ *             PACKET_LENGTH_INVALID_HEADER indicates a malformed packet header.
  */
 int packet_get_length(enum PacketParseType htype,
 		      const char* ptr, unsigned n,  /* Bytes read so far */

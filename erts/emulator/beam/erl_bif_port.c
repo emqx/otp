@@ -1471,7 +1471,7 @@ PacketCallbacks packet_callbacks_erl = {
  Returns:
      {ok, PacketBodyBin, RestBin}
      {more, PacketSz | undefined}
-     {error, invalid}
+     {error, invalid | ebadmsg}
 */
 BIF_RETTYPE decode_packet_3(BIF_ALIST_3)
 {
@@ -1561,7 +1561,9 @@ BIF_RETTYPE decode_packet_3(BIF_ALIST_3)
 
     if (packet_sz < 0) {
         Eterm *hp = HAlloc(BIF_P, 3);
-        res = TUPLE2(hp, am_error, am_invalid);
+        Eterm reason = packet_sz == PACKET_LENGTH_INVALID_HEADER
+            ? am_ebadmsg : am_invalid;
+        res = TUPLE2(hp, am_error, reason);
     } else if (packet_sz == 0 || packet_sz > pca.bin_sz) {
         Eterm* hp = HAlloc(BIF_P, 3);
         Eterm required_size = (packet_sz == 0) ?

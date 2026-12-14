@@ -1573,18 +1573,17 @@ read_application_data_bin(State, Front0, BufferSize0, Rear0, SocketOpts0, RecvFr
                                     recv = State#state.recv#recv{from = RecvFrom,
                                                                  bytes_to_read = BytesToRead},
                                     user_data_buffer = {[Bin0|Front0],BufferSize0,Rear0}}};
-	{error,_Reason} ->
+	{error, Reason} ->
             %% Invalid packet in packet mode
             #state{
                static_env = #static_env{user_socket = UserSocket},
                connection_env = #connection_env{user_application = {_Mon, Pid}}} = State,
-            Buffer = iolist_to_binary([Bin0,Front0|lists:reverse(Rear0)]),
-	    deliver_packet_error(UserSocket, SocketOpts0, Buffer, Pid, RecvFrom),
+	    deliver_packet_error(Reason, UserSocket, SocketOpts0, Pid, RecvFrom),
             {stop, {shutdown, normal},
              State#state{socket_options = SocketOpts0,
                          recv = State#state.recv#recv{from = RecvFrom,
                                                       bytes_to_read = BytesToRead},
-                         user_data_buffer = {[Buffer],BufferSize0,[]}}}
+                         user_data_buffer = {[Bin0|Front0],BufferSize0,Rear0}}}
     end.
 
 read_application_data_deliver(State, Front, BufferSize, Rear, SocketOpts0, RecvFrom, Data) ->
@@ -1820,14 +1819,14 @@ format_reply(UserSocket, #socket_options{active = _, mode = Mode, packet = Packe
              Data) ->
     {ssl, UserSocket, do_format_reply(Mode, Packet, Header, Data)}.
 
-deliver_packet_error(UserSocket, SO= #socket_options{active = Active}, Data, Pid, From) ->
-    send_or_reply(Active, Pid, From, format_packet_error(UserSocket, SO, Data)).
+deliver_packet_error(Reason, UserSocket, SO= #socket_options{active = Active}, Pid, From) ->
+    send_or_reply(Active, Pid, From, format_packet_error(Reason, UserSocket, SO)).
 
-format_packet_error(_, #socket_options{active = false, mode = Mode}, Data) ->
-    {error, {invalid_packet, do_format_reply(Mode, raw, 0, Data)}};
-format_packet_error(UserSocket, #socket_options{active = _, mode = Mode}, Data) ->
+format_packet_error(Reason, _, #socket_options{active = false}) ->
+    {error, {invalid_packet, Reason}};
+format_packet_error(Reason, UserSocket, #socket_options{active = _}) ->
     {ssl_error, UserSocket,
-     {invalid_packet, do_format_reply(Mode, raw, 0, Data)}}.
+     {invalid_packet, Reason}}.
 
 do_format_reply(binary, _, N, Data) when N > 0 ->  % Header mode
     header(N, Data);

@@ -178,6 +178,10 @@
          packet_mqtt_passive/1,
          packet_mqtt_active_once/0,
          packet_mqtt_active_once/1,
+         packet_mqtt_header_error_passive/0,
+         packet_mqtt_header_error_passive/1,
+         packet_mqtt_header_error_active/0,
+         packet_mqtt_header_error_active/1,
          packet_switch_raw_to_mqtt/0,
          packet_switch_raw_to_mqtt/1,
          packet_switch_mqtt_to_raw/0,
@@ -231,6 +235,7 @@
          send_mqtt_frames/2,
          passive_recv_mqtt_frames/2,
          active_once_recv_mqtt_frames/2,
+         recv_mqtt_header_error/1,
          send_raw_to_mqtt/3,
          recv_raw_to_mqtt/2,
          send_mqtt_to_raw/2,
@@ -300,6 +305,8 @@ protocol_packet_tests() ->
 mqtt_packet_tests() ->
     [packet_mqtt_passive,
      packet_mqtt_active_once,
+     packet_mqtt_header_error_passive,
+     packet_mqtt_header_error_active,
      packet_switch_raw_to_mqtt,
      packet_switch_mqtt_to_raw
     ].
@@ -796,7 +803,7 @@ packet_baddata_active(Config) when is_list(Config) ->
 						   {packet, cdr} |
 						   ClientOpts]}]),
     receive
-	{Client, {ssl_error, _, {invalid_packet, _}}} ->
+	{Client, {ssl_error, _, {invalid_packet, invalid}}} ->
             ok;
 	Unexpected ->
 	    ct:fail({unexpected, Unexpected})
@@ -831,7 +838,7 @@ packet_baddata_passive(Config) when is_list(Config) ->
 						   ClientOpts]}]),
 
     receive
-	{Client, {error, {invalid_packet, _}}} ->
+	{Client, {error, {invalid_packet, invalid}}} ->
             ok;
 	Unexpected ->
 	    ct:fail({unexpected, Unexpected})
@@ -865,7 +872,7 @@ packet_size_active(Config) when is_list(Config) ->
 						   {packet, 4}, {packet_size, 10} |
 						   ClientOpts]}]),
     receive
-	{Client, {ssl_error, _, {invalid_packet, _}}}->
+	{Client, {ssl_error, _, {invalid_packet, invalid}}} ->
             ok;
 	Unexpected ->
 	    ct:fail({unexpected, Unexpected})
@@ -902,7 +909,7 @@ packet_size_active_setoptsgetopts(Config) when is_list(Config) ->
                                                    {packet, 4} |
 						   ClientOpts]}]),
     receive
-	{Client, {ssl_error, _, {invalid_packet, _}}} ->
+	{Client, {ssl_error, _, {invalid_packet, invalid}}} ->
             ok;
 	Unexpected ->
 	    ct:fail({unexpected, Unexpected})
@@ -938,7 +945,7 @@ packet_size_passive(Config) when is_list(Config) ->
 						   {packet, 4}, {packet_size, 30} |
 						   ClientOpts]}]),
     receive
-	{Client, {error, {invalid_packet, _}}} ->
+	{Client, {error, {invalid_packet, invalid}}} ->
             ok;
 	Unexpected ->
 	    ct:fail({unexpected, Unexpected})
@@ -973,7 +980,7 @@ packet_size_passive_setgetopts(Config) when is_list(Config) ->
 						   {packet, 4} |
 						   ClientOpts]}]),
     receive
-	{Client, {error, {invalid_packet, _}}} ->
+	{Client, {error, {invalid_packet, invalid}}} ->
             ok;
 	Unexpected ->
 	    ct:fail({unexpected, Unexpected})
@@ -1054,6 +1061,61 @@ packet_mqtt(Config, Active, Recv) ->
 
     ssl_test_lib:close(Server),
     ssl_test_lib:close(Client).
+
+%%--------------------------------------------------------------------
+packet_mqtt_header_error_passive() ->
+    [{doc,"Reserved MQTT packet type makes passive recv return ebadmsg"}].
+
+packet_mqtt_header_error_passive(Config) when is_list(Config) ->
+    ClientOpts = ssl_test_lib:ssl_options(client_rsa_verify_opts, Config),
+    ServerOpts = ssl_test_lib:ssl_options(server_rsa_verify_opts, Config),
+    {ClientNode, ServerNode, Hostname} = ssl_test_lib:run_where(Config),
+
+    Server = ssl_test_lib:start_server([{node, ServerNode}, {port, 0},
+                                      {from, self()},
+                                      {mfa, {ssl, recv, [0]}},
+                                      {options, [{active, false}, {packet, mqtt} | ServerOpts]}]),
+    Port = ssl_test_lib:inet_port(Server),
+    Client = ssl_test_lib:start_client([{node, ClientNode}, {port, Port},
+                                      {host, Hostname}, {from, self()},
+                                      {mfa, {ssl, send, [<<0>>]}},
+                                      {options, [{active, false}, {packet, raw} | ClientOpts]}]),
+
+    ssl_test_lib:check_result(Server, {error, {invalid_packet, ebadmsg}}, Client, ok),
+    ssl_test_lib:close(Server),
+    ssl_test_lib:close(Client).
+
+%%--------------------------------------------------------------------
+packet_mqtt_header_error_active() ->
+    [{doc,"Overlong MQTT Remaining Length produces an ssl_error with ebadmsg"}].
+
+packet_mqtt_header_error_active(Config) when is_list(Config) ->
+    ClientOpts = ssl_test_lib:ssl_options(client_rsa_verify_opts, Config),
+    ServerOpts = ssl_test_lib:ssl_options(server_rsa_verify_opts, Config),
+    {ClientNode, ServerNode, Hostname} = ssl_test_lib:run_where(Config),
+    Data = <<16#C0, 16#80, 16#80, 16#80, 16#80>>,
+
+    Server = ssl_test_lib:start_server([{node, ServerNode}, {port, 0},
+                                      {from, self()},
+                                      {mfa, {?MODULE, recv_mqtt_header_error, []}},
+                                      {options, [{active, true}, {packet, mqtt} | ServerOpts]}]),
+    Port = ssl_test_lib:inet_port(Server),
+    Client = ssl_test_lib:start_client([{node, ClientNode}, {port, Port},
+                                      {host, Hostname}, {from, self()},
+                                      {mfa, {ssl, send, [Data]}},
+                                      {options, [{active, false}, {packet, raw} | ClientOpts]}]),
+
+    ssl_test_lib:check_result(Server, ok, Client, ok),
+    ssl_test_lib:close(Server),
+    ssl_test_lib:close(Client).
+
+recv_mqtt_header_error(Socket) ->
+    receive
+        {ssl_error, Socket, {invalid_packet, ebadmsg}} ->
+            ok;
+        Unexpected ->
+            ct:fail({unexpected, Unexpected})
+    end.
 
 %%--------------------------------------------------------------------
 packet_switch_raw_to_mqtt() ->
