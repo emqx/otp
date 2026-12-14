@@ -247,7 +247,7 @@ packet_size(Config) when is_list(Config) ->
                 case decode_pkt(Type,Bin,[{packet_size,Max}]) of
                     {ok,Unpacked,Rest} when Max=:=0; Max>=byte_size(Packet) ->
                         ok;
-                    {error,_} when Max<byte_size(Packet), Max=/=0 ->
+                    {error,invalid} when Max<byte_size(Packet), Max=/=0 ->
                         ok;
                     {error,_} when Type=:=fcgi, Max=/=0 ->
                         %% packet includes random amount of padding
@@ -318,14 +318,14 @@ neg(Config) when is_list(Config) ->
 mqtt(_Config) ->
     Type = 1, % CONNECT
     {more, undefined} = decode_pkt(mqtt,<<>>),
-    {error, invalid} = decode_pkt(mqtt,<<0>>),
+    {error, ebadmsg} = decode_pkt(mqtt,<<0>>),
     {more, undefined} = decode_pkt(mqtt,<<Type:4,0:4>>),
     {more, 2 + 10} = decode_pkt(mqtt,<<Type:4,0:4, 10:8>>),
     {more, undefined} = decode_pkt(mqtt,<<Type:4,0:4, 1:1,10:7>>),
     {more, 3 + 138} = decode_pkt(mqtt,<<Type:4,0:4, 1:1,10:7,1:8>>),
     {more, 5 + 13*128*128*128 + 12*128*128 + 11*128 + 10} =
         decode_pkt(mqtt,<<Type:4,0:4, 1:1,10:7,1:1,11:7,1:1,12:7,0:1,13:7>>),
-    {error, invalid} =
+    {error, ebadmsg} =
         decode_pkt(mqtt,<<Type:4,0:4, 1:1,10:7,1:1,11:7,1:1,12:7,1:1,13:7>>).
 
 
