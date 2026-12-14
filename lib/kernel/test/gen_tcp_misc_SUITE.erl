@@ -99,6 +99,9 @@
          send_timeout_active/1,
          send_timeout_resume/1,
          buffered_mqtt_header_error/1,
+         mqtt_header_error_passive/1,
+         mqtt_header_error_active/1,
+         mqtt_packet_size_error/1,
          otp_7731/1, zombie_sockets/1, otp_7816/1, otp_8102/1,
          wrapping_oct/0, wrapping_oct/1, otp_9389/1, otp_13939/1,
          otp_12242/1, delay_send_error/1, bidirectional_traffic/1,
@@ -218,7 +221,11 @@ inet_backend_default_cases() ->
     all_std_cases().
 
 inet_backend_inet_cases() ->
-    [prim_inet_recv_marker, buffered_mqtt_header_error] ++ all_std_cases().
+    [prim_inet_recv_marker,
+     mqtt_header_error_passive,
+     mqtt_header_error_active,
+     mqtt_packet_size_error,
+     buffered_mqtt_header_error] ++ all_std_cases().
 
 inet_backend_socket_cases() ->
     all_std_cases().
@@ -7957,6 +7964,79 @@ otp_8102_do(Config, LSocket, Addr, PortNum, {Bin,PType}) ->
     ?P("Got error msg, ok."),
     gen_tcp:close(SSocket),    
     gen_tcp:close(RSocket).
+
+%% Passive recv returns ebadmsg for the reserved packet type.
+mqtt_header_error_passive(Config) when is_list(Config) ->
+    Pre  = fun() -> case ?WHICH_LOCAL_ADDR(inet) of
+                        {ok, Addr} -> Addr;
+                        {error, R} -> throw({skip, R})
+                    end
+           end,
+    Post = fun(_) -> ok end,
+    ?TC_TRY(?FUNCTION_NAME, Pre, fun(Addr) ->
+        {ok, L} = ?LISTEN(Config, 0, [{ip, Addr}, {packet, mqtt}, {active, false}]),
+        {ok, Port} = inet:port(L),
+        {ok, C} = ?CONNECT(Config, Addr, Port, [{active, false}]),
+        {ok, S} = gen_tcp:accept(L),
+        ok = gen_tcp:close(L),
+        ok = gen_tcp:send(C, <<0>>),
+        ?assertEqual({error, ebadmsg}, gen_tcp:recv(S, 0, 5000)),
+        ok = gen_tcp:close(S),
+        ok = gen_tcp:close(C)
+    end, Post).
+
+%% Invalid Remaining Length causes tcp_error before tcp_closed in active mode.
+mqtt_header_error_active(Config) when is_list(Config) ->
+    Pre  = fun() -> case ?WHICH_LOCAL_ADDR(inet) of
+                        {ok, Addr} -> Addr;
+                        {error, R} -> throw({skip, R})
+                    end
+           end,
+    Post = fun(_) -> ok end,
+    ?TC_TRY(?FUNCTION_NAME, Pre, fun(Addr) ->
+        {ok, L} = ?LISTEN(Config, 0, [{ip, Addr}, {packet, mqtt}, {active, false}]),
+        {ok, Port} = inet:port(L),
+        {ok, C} = ?CONNECT(Config, Addr, Port, [{active, false}]),
+        {ok, S} = gen_tcp:accept(L),
+        ok = gen_tcp:close(L),
+        ok = inet:setopts(S, [{active, true}]),
+        %% The fourth Remaining Length byte still has its continuation bit set.
+        ok = gen_tcp:send(C, <<16#C0, 16#80, 16#80, 16#80, 16#80>>),
+        {tcp_error, S, ebadmsg} =
+            receive
+                Error when element(2, Error) =:= S -> Error
+            after 5000 -> ct:fail({timeout, tcp_error})
+            end,
+        {tcp_closed, S} =
+            receive
+                Closed when element(2, Closed) =:= S -> Closed
+            after 5000 -> ct:fail({timeout, tcp_closed})
+            end,
+        ok = gen_tcp:close(S),
+        ok = gen_tcp:close(C)
+    end, Post).
+
+%% A well-formed frame that exceeds packet_size produces emsgsize.
+mqtt_packet_size_error(Config) when is_list(Config) ->
+    Pre  = fun() -> case ?WHICH_LOCAL_ADDR(inet) of
+                        {ok, Addr} -> Addr;
+                        {error, R} -> throw({skip, R})
+                    end
+           end,
+    Post = fun(_) -> ok end,
+    ?TC_TRY(?FUNCTION_NAME, Pre, fun(Addr) ->
+        {ok, L} = ?LISTEN(Config, 0, [{ip, Addr}, {packet, mqtt},
+                                        {packet_size, 3}, {active, false}]),
+        {ok, Port} = inet:port(L),
+        {ok, C} = ?CONNECT(Config, Addr, Port, [{active, false}]),
+        {ok, S} = gen_tcp:accept(L),
+        ok = gen_tcp:close(L),
+        %% QoS 0 PUBLISH with a one-byte topic and one-byte payload.
+        ok = gen_tcp:send(C, <<16#30, 4, 0, 1, $t, $p>>),
+        ?assertEqual({error, emsgsize}, gen_tcp:recv(S, 0, 5000)),
+        ok = gen_tcp:close(S),
+        ok = gen_tcp:close(C)
+    end, Post).
 
 buffered_mqtt_header_error(Config) when is_list(Config) ->
     Pre  = fun() -> case ?WHICH_LOCAL_ADDR(inet) of

@@ -12958,7 +12958,8 @@ static int packet_header_length(tcp_descriptor *desc) {
 **                       TCP_ADDF_NO_READ_AHEAD.
 **                  >  0 Implies that the return value is
 **                       exactly what's missing.
-**        <  0 if there is a decode error
+**        <  0 if there is an error.
+**             PACKET_LENGTH_INVALID_HEADER indicates a malformed packet header.
 */
 static int tcp_remain(tcp_descriptor* desc, int* len)
 {
@@ -13025,10 +13026,27 @@ static int tcp_remain(tcp_descriptor* desc, int* len)
             return nsz; /* Remaining buffer space */
         }
     }
+    else {
+        DEBUGF((" => packet error\r\n"));
+        return tlen;
+    }
 
 error:
     DEBUGF((" => packet error\r\n"));
     return -1;
+}
+
+static int tcp_remain_errno(int error)
+{
+    if (error == PACKET_LENGTH_INVALID_HEADER) {
+#if defined(EBADMSG)
+        return EBADMSG;
+#else
+        /* Supported platforms are expected to define EBADMSG. */
+        return EINVAL;
+#endif
+    }
+    return EMSGSIZE;
 }
 
 /*
@@ -13046,7 +13064,7 @@ static int tcp_deliver(tcp_descriptor* desc, int len)
 	if ((desc->i_buf == NULL) || (desc->i_remain > 0))
 	    return 0;
 	if ((n = tcp_remain(desc, &len)) < 0) /* Packet error */
-            return tcp_recv_error(desc, EMSGSIZE);
+            return tcp_recv_error(desc, tcp_remain_errno(n));
         else if (0 < n) { /* Packet incomplete */
             if (0 < len) /* We know n bytes are missing */
                 desc->i_remain = n;
@@ -13112,7 +13130,7 @@ static int tcp_deliver(tcp_descriptor* desc, int len)
             len = 0;
         }
         else if ((n = tcp_remain(desc, &len)) < 0) /* Packet error */
-            return tcp_recv_error(desc, EMSGSIZE);
+            return tcp_recv_error(desc, tcp_remain_errno(n));
         else if (0 < n) { /* Packet incomplete */
             if (0 < len) /* We know n bytes are missing */
                 desc->i_remain = n;
@@ -13164,7 +13182,7 @@ static int tcp_recv(tcp_descriptor* desc, int request_len)
         int len;
 
 	if ((nread = tcp_remain(desc, &len)) < 0) /* Packet error */
-	    return tcp_recv_error(desc, EMSGSIZE);
+	    return tcp_recv_error(desc, tcp_remain_errno(nread));
         else if (nread == 0) /* We have a complete packet */
             return tcp_deliver(desc, len);
         else if (0 < len) /* We know nread bytes are missing */
@@ -13221,7 +13239,7 @@ static int tcp_recv(tcp_descriptor* desc, int request_len)
             int len;
 
             if ((nread = tcp_remain(desc, &len)) < 0) /* Packet error */
-                return tcp_recv_error(desc, EMSGSIZE);
+                return tcp_recv_error(desc, tcp_remain_errno(nread));
             else if (nread == 0) /* We have a complete packet */
                 return tcp_deliver(desc, len);
             else if (0 < len) /* We know nread bytes are missing */

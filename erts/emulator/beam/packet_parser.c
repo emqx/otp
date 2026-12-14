@@ -487,7 +487,7 @@ int packet_get_length(enum PacketParseType htype,
         ptype = ptr[0] >> 4;
         /* ERROR: Type 0 is reserved, forbidden */
         if (ptype == 0)
-            goto error;
+            return PACKET_LENGTH_INVALID_HEADER;
         while (hlen <= 1 + 4) {
             if (hlen > n) goto more;
             vb = ptr[hlen - 1] & 0x7F;
@@ -503,7 +503,7 @@ int packet_get_length(enum PacketParseType htype,
             }
         }
         /* ERROR: variable byte integer >4 bytes long */
-        goto error;
+        return PACKET_LENGTH_INVALID_HEADER;
     packet:
         /* No special parsing for now */
         goto remain;
