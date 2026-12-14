@@ -32,6 +32,7 @@
          runtime_zero_diff/1,
 	 runtime_update/1, runtime_diff/1,
 	 run_queue_one/1, run_queue_busy/1,
+         run_queue_busy_online/1,
          run_queue_busy_dirty/1,
 	 scheduler_wall_time/1,
          scheduler_wall_time_all/1,
@@ -64,7 +65,8 @@ groups() ->
      {runtime, [],
       [runtime_sanity, runtime_zero_diff, runtime_update, runtime_diff]},
      {run_queue, [], [run_queue_one, run_queue_busy,
-                     run_queue_busy_dirty]}].
+                      run_queue_busy_online,
+                      run_queue_busy_dirty]}].
 
 init_per_testcase(msacc, Config) ->
     try erlang:statistics(microstate_accounting) of
@@ -308,6 +310,9 @@ run_queue_one_test(Config) when is_list(Config) ->
 run_queue_busy(Config) when is_list(Config) ->
     run_queue_busy_peer(?FUNCTION_NAME).
 
+run_queue_busy_online(Config) when is_list(Config) ->
+    run_queue_busy_peer(?FUNCTION_NAME).
+
 run_queue_busy_dirty(Config) when is_list(Config) ->
     run_queue_busy_peer(?FUNCTION_NAME).
 
@@ -327,12 +332,21 @@ run_queue_busy_peer(TestCase) ->
 run_queue_busy_test(run_queue_busy) ->
     process_flag(scheduler, 1),
     process_flag(priority, high),
+    2 = erlang:system_info(schedulers_online),
+    4 = erlang:system_info(schedulers),
     wait_run_queue_busy(false),
 
-    %% A lower-priority process cannot execute on our scheduler while we run.
-    Local = spawn_opt(fun tok_loop/0, [link, {scheduler, 1}, {priority, low}]),
+    %% Lower-priority processes cannot execute on our scheduler while we run.
+    %% Three queued processes are below the threshold; four and five reach it.
+    Locals = [spawn_opt(fun tok_loop/0,
+                        [link, {scheduler, 1}, {priority, low}])
+              || _ <- lists:seq(1, 3)],
+    wait_run_queue_busy(false),
+    Local4 = spawn_opt(fun tok_loop/0, [link, {scheduler, 1}, {priority, low}]),
     true = statistics(run_queue_busy),
-    unlink_kill(Local),
+    Local5 = spawn_opt(fun tok_loop/0, [link, {scheduler, 1}, {priority, low}]),
+    true = statistics(run_queue_busy),
+    lists:foreach(fun unlink_kill/1, [Local4, Local5 | Locals]),
     wait_run_queue_busy(false),
 
     %% Executing process is not queued work.
@@ -343,28 +357,52 @@ run_queue_busy_test(run_queue_busy) ->
                         [link, {scheduler, 2}, {priority, high}]),
     receive running -> ok end,
     wait_run_queue_busy(false),
-    Remote = spawn_opt(fun tok_loop/0,
-                       [link, {scheduler, 2}, {priority, low}]),
+    QueuedRemotes = [spawn_opt(fun tok_loop/0, [link, {scheduler, 2}, {priority, low}])
+                     || _ <- lists:seq(1, 3)],
+    wait_run_queue_busy(false),
+    %% Sum across queues, without counting either executing process.
+    QueuedLocal = spawn_opt(fun tok_loop/0, [link, {scheduler, 1}, {priority, low}]),
     true = statistics(run_queue_busy),
-    unlink_kill(Remote),
-    unlink_kill(Running),
+    unlink_kill(QueuedLocal),
+    wait_run_queue_busy(false),
+    QueuedRemote4 = spawn_opt(fun tok_loop/0, [link, {scheduler, 2}, {priority, low}]),
+    true = statistics(run_queue_busy),
+    lists:foreach(fun unlink_kill/1, [QueuedRemote4, Running | QueuedRemotes]),
+    wait_run_queue_busy(false);
+
+run_queue_busy_test(run_queue_busy_online) ->
+    process_flag(scheduler, 1),
+    process_flag(priority, high),
+    2 = erlang:system_info(schedulers_online),
+    4 = erlang:system_info(schedulers),
+    wait_run_queue_busy(false),
+
+    %% Changing the online count does not change the threshold.
+    Below = [spawn_opt(fun tok_loop/0,
+                       [link, {scheduler, 1}, {priority, low}])
+             || _ <- lists:seq(1, 3)],
+    wait_run_queue_busy(false),
+    2 = erlang:system_flag(schedulers_online, 1),
+    wait_run_queue_busy(false),
+    1 = erlang:system_flag(schedulers_online, 2),
+    wait_run_queue_busy(false),
+    lists:foreach(fun unlink_kill/1, Below),
     wait_run_queue_busy(false);
 
 run_queue_busy_test(run_queue_busy_dirty) ->
     %% An occupied dirty CPU scheduler and a dirty CPU backlog do not count.
     Self = self(),
+    Schedulers = erlang:system_info(schedulers),
     %% alive_waitexiting sends {alive, Pid} and occupies the dirty scheduler
     %% until the process starts exiting. With one dirty CPU scheduler, the
-    %% second worker stays queued behind the first.
+    %% other workers stay queued behind the first.
     WaitExiting = fun () -> erts_debug:dirty_cpu(alive_waitexiting, Self) end,
     Dirty = spawn_link(WaitExiting),
-    _Queued = spawn_link(WaitExiting),
     receive {alive, Dirty} -> ok end,
+    _Queued = [spawn_link(WaitExiting) || _ <- lists:seq(1, Schedulers)],
     wait_until(
-      fun () -> lists:last(statistics(run_queue_lengths)) > 0 end),
-    wait_run_queue_busy(false),
-    true = lists:last(statistics(run_queue_lengths)) > 0,
-    ok.
+      fun () -> lists:last(statistics(run_queue_lengths)) >= Schedulers end),
+    wait_run_queue_busy(false).
 
 unlink_kill(Pid) ->
     unlink(Pid),

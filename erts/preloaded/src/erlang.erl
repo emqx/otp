@@ -8941,10 +8941,11 @@ The possible flags are:
   ```
   {: #statistics_run_queue_busy }
 
-  Returns `true` if queued work is observed on any normal scheduler run queue,
-  and `false` if no queued work is observed. Queued work includes processes,
-  ports, and miscellaneous runtime operations. Currently executing work and the
-  dirty scheduler run queues are excluded.
+  Returns `true` if the observed total number of queued processes and ports on
+  normal scheduler run queues is at least the number of configured normal
+  schedulers (including offline schedulers), and `false` otherwise. Currently
+  executing work, miscellaneous runtime operations, and the dirty scheduler run
+  queues are excluded.
 
   This is a lightweight heuristic for assessing run queue load: information
   does not necessarily represent a consistent snapshot. A result of `false`

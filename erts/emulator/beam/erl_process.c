@@ -9277,26 +9277,30 @@ int
 erts_run_queues_busy(ErtsSchedulerData *esdp)
 {
     ErtsRunQueue *local = esdp->run_queue;
+    Uint queued;
     int ix;
 
     ASSERT(!ERTS_SCHEDULER_IS_DIRTY(esdp));
 
     /*
      * Check the caller's queue first: under load we can often return without
-     * reading another scheduler's cache line. Include queued processes, ports,
-     * and miscellaneous work. Exclude the currently executing process and
-     * both dirty run queues.
+     * reading another scheduler's cache line. Stop once the number of queued
+     * processes and ports reaches the number of configured normal schedulers.
+     * Exclude executing work, miscellaneous operations, and dirty run queues.
      *
      * Note: non-blocking atomic reads do not provide a consistent snapshot.
      */
-    if (!ERTS_IS_RUNQ_EMPTY_FLGS(ERTS_RUNQ_FLGS_GET_NOB(local)))
+    queued = erts_atomic32_read_nob(&local->len);
+    if (queued >= erts_no_run_queues)
         return 1;
 
     for (ix = 0; ix < erts_no_run_queues; ix++) {
         ErtsRunQueue *rq = ERTS_RUNQ_IX(ix);
-        if (rq != local
-            && !ERTS_IS_RUNQ_EMPTY_FLGS(ERTS_RUNQ_FLGS_GET_NOB(rq)))
-            return 1;
+        if (rq != local) {
+            queued += erts_atomic32_read_nob(&rq->len);
+            if (queued >= erts_no_run_queues)
+                return 1;
+        }
     }
 
     return 0;
