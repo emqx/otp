@@ -98,6 +98,7 @@
          send_timeout_para_w_autoclose/1,
          send_timeout_active/1,
          send_timeout_resume/1,
+         buffered_mqtt_header_error/1,
          otp_7731/1, zombie_sockets/1, otp_7816/1, otp_8102/1,
          wrapping_oct/0, wrapping_oct/1, otp_9389/1, otp_13939/1,
          otp_12242/1, delay_send_error/1, bidirectional_traffic/1,
@@ -217,7 +218,7 @@ inet_backend_default_cases() ->
     all_std_cases().
 
 inet_backend_inet_cases() ->
-    [prim_inet_recv_marker] ++ all_std_cases().
+    [prim_inet_recv_marker, buffered_mqtt_header_error] ++ all_std_cases().
 
 inet_backend_socket_cases() ->
     all_std_cases().
@@ -7956,6 +7957,45 @@ otp_8102_do(Config, LSocket, Addr, PortNum, {Bin,PType}) ->
     ?P("Got error msg, ok."),
     gen_tcp:close(SSocket),    
     gen_tcp:close(RSocket).
+
+buffered_mqtt_header_error(Config) when is_list(Config) ->
+    Pre  = fun() -> case ?WHICH_LOCAL_ADDR(inet) of
+                        {ok, Addr} ->
+                            Addr;
+                        {error, Reason} ->
+                            throw({skip, Reason})
+                    end
+           end,
+    TC   = fun(Addr) -> do_buffered_mqtt_header_error(Config, Addr) end,
+    Post = fun(_) -> ok end,
+    ?TC_TRY(?FUNCTION_NAME, Pre, TC, Post).
+
+do_buffered_mqtt_header_error(Config, Addr) ->
+    {ok, L} = ?LISTEN(Config, 0, [binary, {ip, Addr},
+                                 {packet, mqtt}, {active, false},
+                                 {read_ahead, true}]),
+    {ok, Port} = inet:port(L),
+    {ok, C} = ?CONNECT(Config, Addr, Port, [{active, false}]),
+    {ok, S} = gen_tcp:accept(L),
+    ok = gen_tcp:close(L),
+
+    PingReq = <<16#C0, 0>>,
+    %% Send PINGREQ and the reserved type byte together before enabling reads.
+    ok = gen_tcp:send(C, <<PingReq/binary, 0>>),
+    ok = inet:setopts(S, [{active, true}]),
+    %% Match the next message from this socket so the order is checked.
+    Next = fun(Expected) ->
+                   receive
+                       Msg when element(2, Msg) =:= S -> Msg
+                   after 1000 ->
+                       ct:fail({timeout, Expected})
+                   end
+           end,
+    {tcp, S, PingReq} = Next(tcp),
+    {tcp_error, S, _Reason} = Next(tcp_error),
+    {tcp_closed, S} = Next(tcp_closed),
+    gen_tcp:close(S),
+    gen_tcp:close(C).
 
 %% Verify packet_size handles long HTTP header lines.
 otp_9389(Config) when is_list(Config) ->
