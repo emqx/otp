@@ -12939,7 +12939,7 @@ static int tcp_deliver(tcp_descriptor* desc, int len)
 	if ((desc->i_buf == NULL) || (desc->i_remain > 0))
 	    return 0;
 	if ((n = tcp_remain(desc, &len)) < 0) /* Packet error */
-            return n;
+            return tcp_recv_error(desc, EMSGSIZE);
         else if (0 < n) { /* Packet incomplete */
             if (0 < len) /* We know n bytes are missing */
                 desc->i_remain = n;
@@ -13005,7 +13005,7 @@ static int tcp_deliver(tcp_descriptor* desc, int len)
             len = 0;
         }
         else if ((n = tcp_remain(desc, &len)) < 0) /* Packet error */
-            return n;
+            return tcp_recv_error(desc, EMSGSIZE);
         else if (0 < n) { /* Packet incomplete */
             if (0 < len) /* We know n bytes are missing */
                 desc->i_remain = n;
@@ -13231,6 +13231,10 @@ static void tcp_inet_event(ErlDrvData e, ErlDrvEvent event)
     WSANETWORKEVENTS netEv;
     int err;
 
+#ifdef DEBUG
+    ErlDrvPort port = desc->inet.port; /* Used after driver_exit() */
+#endif
+
     DEBUGF(("tcp_inet_event(%p) {s=%d\r\n", 
 	    desc->inet.port, desc->inet.s));
     if (WSAEnumNetworkEvents(desc->inet.s, desc->inet.event,
@@ -13331,12 +13335,11 @@ static void tcp_inet_event(ErlDrvData e, ErlDrvEvent event)
 	else
 	    tcp_recv_closed(desc);
     }
-    DEBUGF(("tcp_inet_event(%p) }\r\n", desc->inet.port));
+    DEBUGF(("tcp_inet_event(%p) }\r\n", port));
     return;
 
  error:
-    DEBUGF(("tcp_inet_event(%p) error}\r\n",
-            desc->inet.port));
+    DEBUGF(("tcp_inet_event(%p) error}\r\n", port));
     return;
 }
 
