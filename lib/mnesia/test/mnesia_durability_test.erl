@@ -29,6 +29,8 @@
 -export([durability_of_disc_copies/1,
          durability_of_disc_only_copies/1,
          load_latest_data/1, load_local_contents_directly/1,
+         retry_interrupted_disc_only_copy/1,
+         finish_interrupted_disc_only_copy/1,
          load_directly_when_all_are_ram_copiesA/1,
          load_directly_when_all_are_ram_copiesB/1,
          load_when_last_replica_becomes_available/1,
@@ -72,6 +74,8 @@ all() ->
 groups() -> 
     [{load_tables, [],
       [load_latest_data, load_local_contents_directly,
+       retry_interrupted_disc_only_copy,
+       finish_interrupted_disc_only_copy,
        load_directly_when_all_are_ram_copiesA,
        load_directly_when_all_are_ram_copiesB,
        {group, late_load_when_all_are_ram_copies_on_ram_nodes},
@@ -106,6 +110,92 @@ end_per_group(_GroupName, Config) ->
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+retry_interrupted_disc_only_copy(Config) when is_list(Config) ->
+    ?needs_disc(Config),
+    [Local, B, C] = Nodes = ?acquire_nodes(3, Config),
+    Tab = ?FUNCTION_NAME,
+    {atomic, ok} = mnesia:create_table(Tab, [{disc_only_copies, Nodes}]),
+    stopped = mnesia:stop(),
+    Source = with_blocked_dets_copy(Tab, B, fun interrupt_before_first_chunk/4),
+    [Backup] = [B, C] -- [Source],
+    ok = mnesia:wait_for_tables([Tab], 10000),
+    Local = mnesia:table_info(Tab, where_to_read),
+    Backup = mnesia:table_info(Tab, load_node),
+    0 = mnesia:table_info(Tab, size),
+    ?verify_mnesia([Local, Backup], [Source]).
+
+interrupt_before_first_chunk(_Holder, _Owner, _Receiver, Sender) ->
+    [] = mnesia_test_lib:kill_mnesia([node(Sender)]),
+    node(Sender).
+
+finish_interrupted_disc_only_copy(Config) when is_list(Config) ->
+    ?needs_disc(Config),
+    [Local, Source] = Nodes = ?acquire_nodes(2, Config),
+    Tab = ?FUNCTION_NAME,
+    {atomic, ok} = mnesia:create_table(Tab, [{disc_only_copies, Nodes}]),
+    stopped = mnesia:stop(),
+    Row = {Tab, 1, updated},
+    ok = rpc:call(Source, mnesia, dirty_write, [Row]),
+    with_blocked_dets_copy(Tab, Source, fun interrupt_after_final_message/4),
+    ok = mnesia:wait_for_tables([Tab], 10000),
+    Local = mnesia:table_info(Tab, where_to_read),
+    Source = mnesia:table_info(Tab, load_node),
+    [Row] = dets:lookup(Tab, 1),
+    ?verify_mnesia([Local], [Source]).
+
+interrupt_after_final_message(Holder, Owner, Receiver, Sender) ->
+    %% Queue both messages before DETS can return its result.
+    true = erlang:suspend_process(Owner),
+    try
+        1 = erlang:trace(Receiver, true, ['receive']),
+        Holder ! release,
+        wait_for_message(Receiver, {Sender, {no_more, nobin}}),
+        [] = mnesia_test_lib:kill_mnesia([node(Sender)]),
+        wait_for_message(Receiver, {copier_done, node(Sender)})
+    after
+        erlang:trace(Receiver, false, ['receive']),
+        erlang:resume_process(Owner)
+    end.
+
+wait_for_message(Pid, Msg) ->
+    receive
+        {trace, Pid, 'receive', Msg} -> ok
+    after 5000 ->
+        ct:fail({missing_message, Msg})
+    end.
+
+with_blocked_dets_copy(Tab, LockNode, Interrupt) ->
+    %% The distributed write lock blocks every sender before the first chunk.
+    Parent = self(),
+    Lock = fun() ->
+                   mnesia:write_lock_table(Tab),
+                   Parent ! {locked, self()},
+                   receive release -> ok after 15000 -> exit(lock_timeout) end
+           end,
+    Holder = spawn(LockNode, mnesia, transaction, [Lock]),
+    try
+        receive {locked, Holder} -> ok after 5000 -> ct:fail(lock_timeout) end,
+        ok = mnesia:start(),
+        {Owner, Receiver, Sender} = wait_for_dets_copy(Tab, 500),
+        Interrupt(Holder, Owner, Receiver, Sender)
+    after
+        Holder ! release
+    end.
+
+wait_for_dets_copy(_Tab, 0) ->
+    ct:fail(dets_copy_not_started);
+wait_for_dets_copy(Tab, Retries) ->
+    Owner = dets:info(Tab, owner),
+    case is_pid(Owner) andalso process_info(Owner, current_function) of
+        {current_function, {mnesia_loader, get_data, 3}} ->
+            {dictionary, Dict} = process_info(Owner, dictionary),
+            {Receiver, Sender} = proplists:get_value(mnesia_table_dets_receiver, Dict),
+            {Owner, Receiver, Sender};
+        _ ->
+            timer:sleep(10),
+            wait_for_dets_copy(Tab, Retries - 1)
+    end.
 
 load_latest_data(doc) ->
     ["Base functionality, verify that the latest data is loaded"];

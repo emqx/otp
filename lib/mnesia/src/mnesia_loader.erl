@@ -398,6 +398,8 @@ do_init_table(Tab,Storage,Cs,SenderPid,
 	    case init_table(Tab,Storage,Init,DetsInfo,SenderPid) of
 		ok ->
 		    tab_receiver(Node,Tab,Storage,Cs,OrigTabRec);
+		{ok, DatBin} when Storage == disc_only_copies ->
+		    finish_copy(Storage,Tab,Cs,SenderPid,DatBin,OrigTabRec);
 		Reason ->
 		    Msg = "[d]ets:init table failed",
 		    verbose("~ts: ~tp: ~tp~n", [Msg, Tab, Reason]),
@@ -487,6 +489,10 @@ get_data(Pid, TabRec, Storage) ->
 	{Pid, {more, Recs}} ->
 	    maybe_reply(Pid, {TabRec, more}, Storage),
 	    {Recs, make_table_fun(Pid, TabRec, Storage)};
+	{Pid, no_more} when Storage == disc_only_copies ->
+	    {Parent, Pid} = erase(mnesia_table_dets_receiver),
+	    Parent ! {dets_input_done, Pid},
+	    end_of_input;
 	{Pid, no_more} ->
 	    end_of_input;
 	{copier_done, Node} ->
@@ -540,29 +546,12 @@ ext_init_table(Action, Alias, Mod, Tab, Fun, State, Sender) ->
 
 init_table(Tab, {ext,Alias,Mod}, Fun, State, Sender) ->
     ext_init_table(Alias, Mod, Tab, Fun, State, Sender);
-init_table(Tab, disc_only_copies, Fun, DetsInfo,Sender) ->
-    ErtsVer = erlang:system_info(version),
-    case DetsInfo of
-	{ErtsVer, DetsData}  ->
-	    try dets:is_compatible_bchunk_format(Tab, DetsData) of
-		false ->
-		    Sender ! {self(), {old_protocol, Tab}},
-		    dets:init_table(Tab, Fun);  %% Old dets version
-		true ->
-		    dets:init_table(Tab, Fun, [{format, bchunk}])
-	    catch
-		error:{undef,[{dets,_,_,_}|_]} ->
-		    Sender ! {self(), {old_protocol, Tab}},
-		    dets:init_table(Tab, Fun);  %% Old dets version
-		error:What ->
-		    What
-	    end;
-	Old when Old /= false ->
-	    Sender ! {self(), {old_protocol, Tab}},
-	    dets:init_table(Tab, Fun);  %% Old dets version
-	_ ->
-	    dets:init_table(Tab, Fun)
-    end;
+init_table(Tab, disc_only_copies, Fun, DetsInfo, Sender) ->
+    Parent = self(),
+    Worker = spawn_link(fun() ->
+                                dets_init_worker(Parent, Tab, Fun, DetsInfo, Sender)
+                        end),
+    wait_for_dets(Worker, undefined, Sender);
 init_table(Tab, _, Fun, _DetsInfo,_) ->
     try
 	true = ets:init_table(Tab, Fun),
@@ -570,6 +559,69 @@ init_table(Tab, _, Fun, _DetsInfo,_) ->
     catch _:Else:Stacktrace -> {Else, Stacktrace}
     end.
 
+%% DETS runs the input function in its table process. Keep the Mnesia
+%% receiver available to forward aborts while the worker waits for DETS.
+dets_init_worker(Parent, Tab, Fun, DetsInfo, Sender) ->
+    %% Identify the worker in process dumps alongside mnesia_table_receiver.
+    put(mnesia_dets_worker, {Tab, node(Sender), Sender}),
+    Init = fun(read) ->
+                   put(mnesia_table_dets_receiver, {Parent, Sender}),
+                   Parent ! {dets_receiver_pid, self()},
+                   Fun(read);
+              (close) ->
+                   Fun(close)
+           end,
+    Result = init_dets(Parent, Tab, Init, DetsInfo, Sender),
+    Parent ! {self(), Result},
+    unlink(Parent).
+
+wait_for_dets(Worker, Receiver, Sender) ->
+    receive
+        {dets_receiver_pid, Pid} ->
+            wait_for_dets(Worker, Pid, Sender);
+        {dets_input_done, Sender} ->
+            %% Leave the final message and any abort in order for tab_receiver.
+            wait_for_dets(Worker, undefined, Sender);
+        {Worker, Result} ->
+            Result;
+        {Sender, {no_more, DatBin}} when is_pid(Receiver) ->
+            %% A later abort must not discard a complete copy.
+            case wait_for_dets(Worker, undefined, Sender) of
+                ok -> {ok, DatBin};
+                Error -> Error
+            end;
+        {copier_done, Node} = Abort when is_pid(Receiver), Node =:= node(Sender) ->
+            Receiver ! Abort,
+            _ = wait_for_dets(Worker, undefined, Sender),
+            Abort;
+        {'EXIT', Pid, Reason} ->
+            handle_exit(Pid, Reason),
+            wait_for_dets(Worker, Receiver, Sender)
+    end.
+
+init_dets(Parent, Tab, Fun, DetsInfo, Sender) ->
+    ErtsVer = erlang:system_info(version),
+    case DetsInfo of
+	{ErtsVer, DetsData}  ->
+	    try dets:is_compatible_bchunk_format(Tab, DetsData) of
+		false ->
+		    Sender ! {Parent, {old_protocol, Tab}},
+		    dets:init_table(Tab, Fun);  %% Old dets version
+		true ->
+		    dets:init_table(Tab, Fun, [{format, bchunk}])
+	    catch
+		error:{undef,[{dets,_,_,_}|_]} ->
+		    Sender ! {Parent, {old_protocol, Tab}},
+		    dets:init_table(Tab, Fun);  %% Old dets version
+		error:What ->
+		    What
+	    end;
+	Old when Old /= false ->
+	    Sender ! {Parent, {old_protocol, Tab}},
+	    dets:init_table(Tab, Fun);  %% Old dets version
+	_ ->
+	    dets:init_table(Tab, Fun)
+    end.
 
 finish_copy(Storage,Tab,Cs,SenderPid,DatBin,OrigTabRec) ->
     TabRef = {Storage, Tab},
