@@ -63,7 +63,7 @@
 -export([update_counter_with_default/1]).
 -export([update_counter_with_default_bad_pos/1]).
 -export([update_counter_table_growth/1]).
--export([member/1]).
+-export([member/1, member_concurrent_growth/1]).
 -export([memory/1]).
 -export([select_fail/1]).
 -export([t_insert_new/1]).
@@ -150,8 +150,8 @@ all() ->
      update_counter_with_default_bad_pos,
      partly_bound,
      update_counter_table_growth,
-     match_heavy, {group, fold}, member, t_delete_object,
-     select_bound_chunk,
+     match_heavy, {group, fold}, member, member_concurrent_growth,
+     t_delete_object, select_bound_chunk,
      t_init_table, t_whitebox, t_delete_all_objects,
      t_test_ms, t_select_delete, t_select_replace,
      t_select_replace_next_bug,
@@ -5956,6 +5956,33 @@ member_do(Opts) ->
     {'EXIT',{badarg,_}} = (catch ets:member(finnsinte, 23)),
     {'EXIT',{badarg,_}} = (catch ets:member(T, 23)),
     verify_etsmem(EtsMem).
+
+%% OTP-20152. Keep a negative key present while filltabint/2 inserts positive keys.
+member_concurrent_growth(_Config) ->
+    only_if_smp(fun() ->
+        OldScheduler = process_flag(scheduler, 1),
+        try
+            lists:foreach(fun check_member_during_growth/1, lists:seq(-512, -1))
+        after
+            process_flag(scheduler, OldScheduler)
+        end
+    end).
+
+check_member_during_growth(Key) ->
+    T = ets_new(member, [public, {write_concurrency, true}]),
+    true = ets:insert(T, {Key}),
+    {_, Ref} = my_spawn_opt(fun() -> filltabint(T, 512) end,
+                            [monitor, {scheduler, 2}]),
+    member_until_down(T, Key, Ref),
+    true = ets:delete(T).
+
+member_until_down(T, Key, Ref) ->
+    true = ets:member(T, Key),
+    receive
+        {'DOWN', Ref, process, _, Reason} -> normal = Reason
+    after 0 ->
+        member_until_down(T, Key, Ref)
+    end.
 
 
 build_table(L1,L2,Num) ->
