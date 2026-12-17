@@ -29,6 +29,7 @@
 -export([durability_of_disc_copies/1,
          durability_of_disc_only_copies/1,
          load_latest_data/1, load_local_contents_directly/1,
+         retry_interrupted_disc_only_copy/1,
          load_directly_when_all_are_ram_copiesA/1,
          load_directly_when_all_are_ram_copiesB/1,
          load_when_last_replica_becomes_available/1,
@@ -72,6 +73,7 @@ all() ->
 groups() -> 
     [{load_tables, [],
       [load_latest_data, load_local_contents_directly,
+       retry_interrupted_disc_only_copy,
        load_directly_when_all_are_ram_copiesA,
        load_directly_when_all_are_ram_copiesB,
        {group, late_load_when_all_are_ram_copies_on_ram_nodes},
@@ -106,6 +108,52 @@ end_per_group(_GroupName, Config) ->
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+retry_interrupted_disc_only_copy(Config) when is_list(Config) ->
+    ?needs_disc(Config),
+    [Local, B, C] = Nodes = ?acquire_nodes(3, Config),
+    Tab = ?FUNCTION_NAME,
+    {atomic, ok} = mnesia:create_table(Tab, [{disc_only_copies, Nodes}]),
+    stopped = mnesia:stop(),
+    %% Hold the sender between its first message and the first data chunk.
+    Parent = self(),
+    Lock = fun() ->
+                   mnesia:write_lock_table(Tab),
+                   Parent ! {locked, self()},
+                   receive release -> ok after 15000 -> exit(lock_timeout) end
+           end,
+    Holder = spawn(B, mnesia, transaction, [Lock]),
+    Source =
+        try
+            receive {locked, Holder} -> ok after 5000 -> ct:fail(lock_timeout) end,
+            ok = mnesia:start(),
+            Node = wait_for_dets_copy(Tab, 500),
+            [] = mnesia_test_lib:kill_mnesia([Node]),
+            Node
+        after
+            Holder ! release
+        end,
+    [Backup] = [B, C] -- [Source],
+    ok = mnesia:wait_for_tables([Tab], 10000),
+    Local = mnesia:table_info(Tab, where_to_read),
+    Backup = mnesia:table_info(Tab, load_node),
+    0 = mnesia:table_info(Tab, size),
+    ?verify_mnesia([Local, Backup], [Source]).
+
+wait_for_dets_copy(_Tab, 0) ->
+    ct:fail(dets_copy_not_started);
+wait_for_dets_copy(Tab, Retries) ->
+    Owner = dets:info(Tab, owner),
+    case is_pid(Owner) andalso process_info(Owner, current_function) of
+        {current_function, {mnesia_loader, get_data, 3}} ->
+            [Source] = [N || Pid <- processes(),
+                             {dictionary, Dict} <- [process_info(Pid, dictionary)],
+                             {mnesia_table_receiver, {T, N, _}} <- Dict, T =:= Tab],
+            Source;
+        _ ->
+            timer:sleep(10),
+            wait_for_dets_copy(Tab, Retries - 1)
+    end.
 
 load_latest_data(doc) ->
     ["Base functionality, verify that the latest data is loaded"];
