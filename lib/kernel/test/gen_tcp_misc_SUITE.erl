@@ -98,7 +98,7 @@
          send_timeout_para_w_autoclose/1,
          send_timeout_active/1,
          send_timeout_resume/1,
-         buffered_mqtt_header_error/1,
+         buffered_mqtt_header_error/1, mqtt_invalid_length/1, mqtt_packet_size/1,
          otp_7731/1, zombie_sockets/1, otp_7816/1, otp_8102/1,
          wrapping_oct/0, wrapping_oct/1, otp_9389/1, otp_13939/1,
          otp_12242/1, delay_send_error/1, bidirectional_traffic/1,
@@ -214,7 +214,7 @@ inet_backend_default_cases() ->
     all_std_cases().
 
 inet_backend_inet_cases() ->
-    [prim_inet_recv_marker, buffered_mqtt_header_error] ++ all_std_cases().
+    [prim_inet_recv_marker] ++ all_std_cases().
 
 inet_backend_socket_cases() ->
     all_std_cases().
@@ -229,6 +229,7 @@ all_std_cases() ->
      {group, econnreset},
      {group, linger_zero},
      default_options, http_bad_packet, busy_send,
+     buffered_mqtt_header_error, mqtt_invalid_length, mqtt_packet_size,
      {group, busy_disconnect},
      fill_sendq,
      {group, partial_recv_and_close},
@@ -7943,7 +7944,24 @@ otp_8102_do(Config, LSocket, Addr, PortNum, {Bin,PType}) ->
     gen_tcp:close(SSocket),    
     gen_tcp:close(RSocket).
 
+%% {packet, mqtt} reports an invalid packet as {invalid_packet, Header},
+%% where Header is the rejected MQTT fixed header and nothing more.
+
+%% An invalid header buffered behind a valid packet must not be swallowed.
 buffered_mqtt_header_error(Config) when is_list(Config) ->
+    %% A PINGREQ followed by the reserved packet type 0.
+    mqtt_error(Config, <<16#C0, 0>>, <<0>>, <<>>).
+
+mqtt_invalid_length(Config) when is_list(Config) ->
+    %% The fourth Remaining Length byte still has the continuation bit set.
+    mqtt_error(Config, <<>>, <<16#30, 128, 128, 128, 128>>, <<1, 2, 3>>).
+
+mqtt_packet_size(Config) when is_list(Config) ->
+    %% A well-formed header of a packet over packet_size.
+    %% The payload read ahead with it must not be reported.
+    mqtt_error(Config, <<>>, <<16#30, 9>>, <<"123456789">>).
+
+mqtt_error(Config, Prefix, Header, Tail) ->
     Pre  = fun() -> case ?WHICH_LOCAL_ADDR(inet) of
                         {ok, Addr} ->
                             Addr;
@@ -7951,36 +7969,49 @@ buffered_mqtt_header_error(Config) when is_list(Config) ->
                             throw({skip, Reason})
                     end
            end,
-    TC   = fun(Addr) -> do_buffered_mqtt_header_error(Config, Addr) end,
+    TC   = fun(Addr) ->
+                   do_mqtt_error(Config, Addr, Prefix, Header, Tail)
+           end,
     Post = fun(_) -> ok end,
     ?TC_TRY(?FUNCTION_NAME, Pre, TC, Post).
 
-do_buffered_mqtt_header_error(Config, Addr) ->
-    {ok, L} = ?LISTEN(Config, 0, [binary, {ip, Addr},
-                                 {packet, mqtt}, {active, false},
-                                 {read_ahead, true}]),
+do_mqtt_error(Config, Addr, Prefix, Header, Tail) ->
+    {ok, L} = ?LISTEN(Config, 0, [binary, {ip, Addr}, {active, false},
+                                  {packet, mqtt}, {packet_size, 8},
+                                  {read_ahead, true}]),
     {ok, Port} = inet:port(L),
-    {ok, C} = ?CONNECT(Config, Addr, Port, [{active, false}]),
-    {ok, S} = gen_tcp:accept(L),
-    ok = gen_tcp:close(L),
+    Data = <<Prefix/binary, Header/binary, Tail/binary>>,
+    lists:foreach(
+      fun(Active) ->
+              {ok, C} = ?CONNECT(Config, Addr, Port, [{active, false}]),
+              {ok, S} = gen_tcp:accept(L),
+              %% Send everything before the first read.
+              ok = gen_tcp:send(C, Data),
+              do_mqtt_error_recv(Config, S, Active, Prefix, Header),
+              gen_tcp:close(S),
+              gen_tcp:close(C)
+      end, [true, false]),
+    gen_tcp:close(L).
 
-    PingReq = <<16#C0, 0>>,
-    %% Send PINGREQ and the reserved type byte together before enabling reads.
-    ok = gen_tcp:send(C, <<PingReq/binary, 0>>),
+do_mqtt_error_recv(Config, S, true, Prefix, Header) ->
     ok = inet:setopts(S, [{active, true}]),
     %% Match the next message from this socket so the order is checked.
-    Next = fun(Expected) ->
+    Next = fun() ->
                    receive
                        Msg when element(2, Msg) =:= S -> Msg
                    after 1000 ->
-                       ct:fail({timeout, Expected})
+                           ct:fail(timeout)
                    end
            end,
-    {tcp, S, PingReq} = Next(tcp),
-    {tcp_error, S, _Reason} = Next(tcp_error),
-    {tcp_closed, S} = Next(tcp_closed),
-    gen_tcp:close(S),
-    gen_tcp:close(C).
+    Prefix =:= <<>> orelse ({tcp, S, Prefix} = Next()),
+    {tcp_error, S, {invalid_packet, Header}} = Next(),
+    %% The inet backend closes the socket, as it does for emsgsize.
+    ?IS_SOCKET_BACKEND(Config) orelse ({tcp_closed, S} = Next()),
+    ok;
+do_mqtt_error_recv(_Config, S, false, Prefix, Header) ->
+    Prefix =:= <<>> orelse ({ok, Prefix} = gen_tcp:recv(S, 0, 1000)),
+    {error, {invalid_packet, Header}} = gen_tcp:recv(S, 0, 1000),
+    ok.
 
 %% Verify packet_size handles long HTTP header lines.
 otp_9389(Config) when is_list(Config) ->

@@ -1572,6 +1572,7 @@ static ErlDrvTermData am_closed;
 static ErlDrvTermData am_tcp_passive;
 static ErlDrvTermData am_tcp_closed;
 static ErlDrvTermData am_tcp_error;
+static ErlDrvTermData am_invalid_packet;
 static ErlDrvTermData am_empty_out_q;
 static ErlDrvTermData am_ssl_tls;
 #ifdef HAVE_UDP
@@ -4539,6 +4540,7 @@ static int inet_init(void)
     INIT_ATOM(tcp_passive);
     INIT_ATOM(tcp_closed);
     INIT_ATOM(tcp_error);
+    INIT_ATOM(invalid_packet);
 #ifdef HAVE_UDP
     INIT_ATOM(udp_passive);
     INIT_ATOM(udp_error);
@@ -12734,8 +12736,72 @@ static int tcp_recv_closed(tcp_descriptor* desc)
 }
 
 
-/* We have a read error determine the action */
-static int tcp_recv_error(tcp_descriptor* desc, int err)
+/* The packet parser rejected an MQTT fixed header.
+ * Report {invalid_packet, Header} in place of the error atom, so that the
+ * application can tell a malformed header from a too large packet.
+ * Header is the bytes the parser inspected: at most 5, and never payload,
+ * even when more data has been read ahead.
+ *
+ * Active:  {tcp_error, Port, {invalid_packet, Header}}
+ * Passive: {inet_async, Port, Ref, {error, {invalid_packet, Header}}}
+ *          to every waiting caller
+ *
+ * Must be called before the input buffer is cleared.
+ */
+static void tcp_mqtt_error(tcp_descriptor* desc)
+{
+    const unsigned char* buf = (const unsigned char*) desc->i_ptr_start;
+    int n = desc->i_ptr - desc->i_ptr_start;
+    int len = 1;
+    ErlDrvTermData port = desc->inet.dport;
+    ErlDrvTermData spec[3*LOAD_ATOM_CNT + LOAD_PORT_CNT + LOAD_INT_CNT +
+                        LOAD_BUF2BINARY_CNT + 3*LOAD_TUPLE_CNT];
+    ErlDrvTermData caller;
+    int aid, req, i;
+
+    ASSERT(n > 0);
+    /* The reserved type 0 is rejected on the first byte.
+     * Otherwise the Remaining Length bytes were inspected too. */
+    if (buf[0] >> 4) {
+        while (len < n && len < 5) {
+            if (!(buf[len++] & 0x80))
+                break;
+        }
+    }
+
+    if (desc->inet.active) {
+        i = 0;
+        i = LOAD_ATOM(spec, i, am_tcp_error);
+        i = LOAD_PORT(spec, i, port);
+        i = LOAD_ATOM(spec, i, am_invalid_packet);
+        i = LOAD_BUF2BINARY(spec, i, buf, len);
+        i = LOAD_TUPLE(spec, i, 2);
+        i = LOAD_TUPLE(spec, i, 3);
+        erl_drv_output_term(port, spec, i);
+        return;
+    }
+
+    while (deq_async(INETP(desc), &aid, &caller, &req) == 0) {
+        i = 0;
+        i = LOAD_ATOM(spec, i, am_inet_async);
+        i = LOAD_PORT(spec, i, port);
+        i = LOAD_INT(spec, i, aid);
+        i = LOAD_ATOM(spec, i, am_error);
+        i = LOAD_ATOM(spec, i, am_invalid_packet);
+        i = LOAD_BUF2BINARY(spec, i, buf, len);
+        i = LOAD_TUPLE(spec, i, 2);
+        i = LOAD_TUPLE(spec, i, 2);
+        i = LOAD_TUPLE(spec, i, 4);
+        ASSERT(i == sizeof(spec)/sizeof(*spec));
+        erl_drv_send_term(port, caller, spec, i);
+    }
+}
+
+/* We have a read error determine the action.
+ * With mqtt_error set, tcp_mqtt_error() reports the error
+ * instead of the error atom for err.
+ */
+static int do_tcp_recv_error(tcp_descriptor* desc, int err, int mqtt_error)
 {
     if (err != ERRNO_BLOCK) {
 	if (IS_BUSY(INETP(desc))) {
@@ -12754,6 +12820,8 @@ static int tcp_recv_error(tcp_descriptor* desc, int err)
             tcp_sendfile_aborted(desc, err);
         }
 #endif
+        if (mqtt_error)
+            tcp_mqtt_error(desc);
 	if (!desc->inet.active) {
 	    /* We must cancel any timer here ! */
             clean_multi_timers(desc, INETP(desc)->port);
@@ -12763,10 +12831,12 @@ static int tcp_recv_error(tcp_descriptor* desc, int err)
 	    } else {
 		desc_close_read(INETP(desc));
 	    }
-	    async_error_am_all(INETP(desc), error_atom(err));
+            if (!mqtt_error)
+                async_error_am_all(INETP(desc), error_atom(err));
 	} else {
 	    tcp_clear_input(desc);
-	    tcp_error_message(desc, err); /* first error */
+            if (!mqtt_error)
+                tcp_error_message(desc, err); /* first error */
 	    tcp_closed_message(desc);     /* then closed */
 	    if (desc->inet.exitf)
 		driver_exit(desc->inet.port, err);
@@ -12778,6 +12848,11 @@ static int tcp_recv_error(tcp_descriptor* desc, int err)
     return 0;
 }
 
+
+static int tcp_recv_error(tcp_descriptor* desc, int err)
+{
+    return do_tcp_recv_error(desc, err, 0);
+}
 
 /* To be called after packet_get_length() has returned that
  * more bytes are needed (or when we know that it would).
@@ -12851,7 +12926,7 @@ static int packet_header_length(tcp_descriptor *desc) {
 **                       TCP_ADDF_NO_READ_AHEAD.
 **                  >  0 Implies that the return value is
 **                       exactly what's missing.
-**        <  0 if there is a decode error
+**        <  0 on error. The error has been reported and desc may be freed.
 */
 static int tcp_remain(tcp_descriptor* desc, int* len)
 {
@@ -12877,7 +12952,7 @@ static int tcp_remain(tcp_descriptor* desc, int* len)
         else { /* need known more */
             int nread;
             if (tcp_expand_buffer(desc, tlen) < 0)
-                return -1;
+                goto error;
             nread = tlen - n;
             DEBUGF((" => remain=%d\r\n", nread));
             return nread;
@@ -12901,7 +12976,7 @@ static int tcp_remain(tcp_descriptor* desc, int* len)
                      * to max packet size
                      */
                     if (tcp_expand_buffer(desc, desc->inet.psize) < 0)
-                        return -1;
+                        goto error;
                     return desc->inet.psize - n;;
                 }
                 else
@@ -12921,7 +12996,8 @@ static int tcp_remain(tcp_descriptor* desc, int* len)
 
 error:
     DEBUGF((" => packet error\r\n"));
-    return -1;
+    return do_tcp_recv_error(desc, EMSGSIZE,
+                             tlen < 0 && desc->inet.htype == TCP_PB_MQTT);
 }
 
 /*
@@ -12939,7 +13015,7 @@ static int tcp_deliver(tcp_descriptor* desc, int len)
 	if ((desc->i_buf == NULL) || (desc->i_remain > 0))
 	    return 0;
 	if ((n = tcp_remain(desc, &len)) < 0) /* Packet error */
-            return tcp_recv_error(desc, EMSGSIZE);
+            return -1;
         else if (0 < n) { /* Packet incomplete */
             if (0 < len) /* We know n bytes are missing */
                 desc->i_remain = n;
@@ -13005,7 +13081,7 @@ static int tcp_deliver(tcp_descriptor* desc, int len)
             len = 0;
         }
         else if ((n = tcp_remain(desc, &len)) < 0) /* Packet error */
-            return tcp_recv_error(desc, EMSGSIZE);
+            return -1;
         else if (0 < n) { /* Packet incomplete */
             if (0 < len) /* We know n bytes are missing */
                 desc->i_remain = n;
@@ -13057,7 +13133,7 @@ static int tcp_recv(tcp_descriptor* desc, int request_len)
         int len;
 
 	if ((nread = tcp_remain(desc, &len)) < 0) /* Packet error */
-	    return tcp_recv_error(desc, EMSGSIZE);
+	    return -1;
         else if (nread == 0) /* We have a complete packet */
             return tcp_deliver(desc, len);
         else if (0 < len) /* We know nread bytes are missing */
@@ -13114,7 +13190,7 @@ static int tcp_recv(tcp_descriptor* desc, int request_len)
             int len;
 
             if ((nread = tcp_remain(desc, &len)) < 0) /* Packet error */
-                return tcp_recv_error(desc, EMSGSIZE);
+                return -1;
             else if (nread == 0) /* We have a complete packet */
                 return tcp_deliver(desc, len);
             else if (0 < len) /* We know nread bytes are missing */

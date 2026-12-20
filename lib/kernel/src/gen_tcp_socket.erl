@@ -2412,6 +2412,9 @@ handle_recv_packet(P, D, ActionsR, Buffer, BufferSize, recv = _CS) ->
         {more, Length} ->
             handle_recv_more(
               P, D, ActionsR, Data, BufferSize, Length);
+        {error, invalid} when map_get(packet, D) =:= mqtt ->
+            handle_recv_error(
+              P, D, ActionsR, {invalid_packet, mqtt_header(Data)});
         {error, invalid} ->
             handle_recv_error(P, D, ActionsR, emsgsize);
         {error, Reason} ->
@@ -2432,6 +2435,18 @@ handle_recv_packet(
         {error, _} ->
             handle_recv_error(P, D, ActionsR, Reason)
     end.
+
+%% The MQTT fixed header that erlang:decode_packet/3 rejected:
+%% the bytes it inspected, at most 5, and never payload.
+mqtt_header(Data) ->
+    Size = case Data of
+               <<0:4, _:4, _/binary>> -> 1;
+               <<_:8, 0:1, _/bits>> -> 2;
+               <<_:16, 0:1, _/bits>> -> 3;
+               <<_:24, 0:1, _/bits>> -> 4;
+               _ -> 5
+           end,
+    binary:copy(binary:part(Data, 0, Size)).
 
 handle_recv_more(
   P, D, ActionsR, Buffer, BufferSize, Length) ->
@@ -2560,7 +2575,7 @@ packet_header_length(PacketType) ->
         sunrm   -> 4;
         fcgi    -> 8;
         tpkt    -> 4;
-        mqtt    -> 2;
+        mqtt    -> 1; % A reserved packet type fails on the first byte
         ssl     -> 5;
         ssl_tls -> 5;
         asn1    -> 2;
@@ -2596,7 +2611,8 @@ handle_recv_error(
     %%
     if
         Reason =:= timeout;
-        Reason =:= emsgsize ->
+        Reason =:= emsgsize;
+        tuple_size(Reason) =:= 2, element(1, Reason) =:= invalid_packet ->
             {D_1, ActionsR_1} =
                 case Active of
                     false ->
