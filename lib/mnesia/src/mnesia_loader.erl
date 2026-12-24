@@ -579,7 +579,7 @@ finish_copy(Storage,Tab,Cs,SenderPid,DatBin,OrigTabRec) ->
             %% Older senders expect the original receiver in the reply.
             SenderPid ! {OrigTabRec, no_more},
             Ref = monitor(process, SenderPid),
-            subscr_receiver(TabRef, Cs#cstruct.record_name, Ref),
+            subscr_receiver(TabRef, Cs#cstruct.record_name, Ref, OrigTabRec),
             maybe_dump_disc_copy(TabRef);
         Error ->
             Error
@@ -609,17 +609,25 @@ subscr_postprocess(TabRef, RecName) ->
 	    ets:delete(SubscrCache)
     end.
 
-subscr_receiver(TabRef = {_, Tab}, RecName, Ref) ->
+subscr_receiver(TabRef = {_, Tab}, RecName, Ref, OrigTabRec) ->
     receive
 	{mnesia_table_event, {_Op, Val, _Tid}} = Event
 	  when element(1, Val) =:= Tab; element(1, Val) =:= schema ->
 	    handle_subscr_event(Event, TabRef, RecName),
-	    subscr_receiver(TabRef, RecName, Ref);
+	    subscr_receiver(TabRef, RecName, Ref, OrigTabRec);
 
 	{'EXIT', Pid, Reason} ->
 	    handle_exit(Pid, Reason),
-	    subscr_receiver(TabRef, RecName, Ref);
+	    subscr_receiver(TabRef, RecName, Ref, OrigTabRec);
 
+        {'DOWN', Ref, process, _, _} when OrigTabRec =/= self() ->
+            %% On restart, wait_on_load_complete/1 may still have events
+            %% to forward. It will forward this marker after those events.
+            ?eval_debug_fun({?MODULE, sender_down}, {Tab, OrigTabRec}),
+            OrigTabRec ! {flush_subscriptions, Ref},
+            subscr_receiver(TabRef, RecName, Ref, OrigTabRec);
+        {flush_subscriptions, Ref} ->
+            ok;
         {'DOWN', Ref, process, _, _} ->
             ok
     end.

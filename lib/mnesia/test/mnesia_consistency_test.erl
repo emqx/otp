@@ -34,6 +34,7 @@
          consistency_after_restart_2_ram/1,
          consistency_after_restart_2_disc/1,
          consistency_after_restart_2_disc_only/1,
+         restart_with_pending_event/1,
          consistency_after_dump_tables_1_ram/1,
          consistency_after_dump_tables_2_ram/1,
          consistency_after_add_replica_2_ram/1,
@@ -125,7 +126,8 @@ groups() ->
        consistency_after_restart_1_disc_only,
        consistency_after_restart_2_ram,
        consistency_after_restart_2_disc,
-       consistency_after_restart_2_disc_only]},
+       consistency_after_restart_2_disc_only,
+       restart_with_pending_event]},
      {consistency_after_dump_tables, [],
       [consistency_after_dump_tables_1_ram,
        consistency_after_dump_tables_2_ram]},
@@ -392,6 +394,34 @@ consistency_after_restart(ReplicaType, NodeConfig, Config) ->
     ?match([], mnesia_test_lib:start_mnesia(Nodes,[account,branch,teller, history])), 
     mnesia_tpcb:stop(),
     ?match(ok, mnesia_tpcb:verify_tabs()),
+    ?verify_mnesia(Nodes, []).
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+restart_with_pending_event(suite) -> [];
+restart_with_pending_event(Config) when is_list(Config) ->
+    ?is_debug_compiled,
+    [A, B] = Nodes = ?acquire_nodes(2, Config),
+    Tab = restart_with_pending_event,
+    ?match({atomic, ok}, mnesia:create_table(Tab, [{ram_copies, Nodes}])),
+    mnesia_test_lib:stop_mnesia([A]),
+    ?match(ok, rpc:call(B, mnesia, dirty_write, [{Tab, 1, old}])),
+    ?match(ok, rpc:call(B, mnesia, dirty_write, [{Tab, 2, keep}])),
+    %% Model a delete still in the original receiver's queue at sender exit.
+    Id = {mnesia_loader, sender_down},
+    Pending = fun(_, {T, Parent}) when T =:= Tab, Parent =/= self() ->
+                      Parent ! {mnesia_table_event, {delete, {T, 1}, {dirty, self()}}},
+                      ok
+              end,
+    ?activate_debug_fun(Id, Pending, ok),
+    try
+        ?match([], mnesia_test_lib:start_mnesia([A], [Tab]))
+    after
+        ?deactivate_debug_fun(Id)
+    end,
+    ?match(B, mnesia:table_info(Tab, load_node)),
+    ?match([], ets:lookup(Tab, 1)),
+    ?match([{Tab, 2, keep}], ets:lookup(Tab, 2)),
     ?verify_mnesia(Nodes, []).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
