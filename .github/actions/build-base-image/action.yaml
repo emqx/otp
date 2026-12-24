@@ -16,6 +16,7 @@ runs:
     using: composite
     steps:
       - name: Cleanup GH Runner
+        if: runner.environment == 'github-hosted'
         shell: bash -euxo pipefail {0}
         run: |
             ## Delete large files from runner to get more disk space
@@ -23,7 +24,9 @@ runs:
             sudo rm -rf /usr/share/dotnet
             sudo rm -rf /opt/ghc
             sudo rm -rf "/usr/local/share/boost"
-            sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+            if [[ -n "${AGENT_TOOLSDIRECTORY:-}" ]]; then
+                sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+            fi
 
       - name: Cache BASE image
         uses: actions/cache@v3

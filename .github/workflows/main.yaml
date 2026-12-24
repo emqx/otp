@@ -147,7 +147,7 @@ jobs:
     runs-on: macos-15
     needs: pack
     env:
-      WXWIDGETS_VERSION: 3.1.5
+      WXWIDGETS_VERSION: 3.2.8.1
     steps:
       - uses: actions/checkout@v4.1.0
 
@@ -172,7 +172,7 @@ jobs:
           tar -xzf ./otp_src.tar.gz
           export PATH=$PWD/wxWidgets/release/bin:$PATH
           cd otp
-          $GITHUB_WORKSPACE/.github/scripts/build-macos.sh build_docs --disable-dynamic-ssl-lib
+          $GITHUB_WORKSPACE/.github/scripts/build-macos.sh build_docs --disable-dynamic-ssl-lib --with-ssl="$(brew --prefix openssl@3)"
           tar -czf otp_macos_$(cat OTP_VERSION)_x86-64.tar.gz -C release .
 
       - name: Test Erlang
@@ -290,7 +290,8 @@ jobs:
 
   build:
     name: Build Erlang/OTP
-    runs-on: ubuntu-latest
+    # Docker on Ubuntu 26.04 blocks socketcall in the i386 build containers.
+    runs-on: ${{ matrix.type == 'clang' && 'ubuntu-latest' || 'ubuntu-24.04' }}
     needs: pack
 
     strategy:

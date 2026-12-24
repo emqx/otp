@@ -199,7 +199,7 @@ get_app_paths(src, AppDirs, URL) ->
 	      VsnStr = 
 		  case file:read_file(VsnFile) of
 		      {ok, Bin} ->
-			  case re:run(Bin, ".*VSN\s*=\s*([0-9\.]+).*",[{capture,[1],list}]) of
+			  case re:run(Bin, ".*VSN\s*=\s*([0-9.]+(?:-emqx-[0-9]+)?)",[{capture,[1],list}]) of
 			      {match, [V]} ->
 				  V;
 			      nomatch ->
@@ -217,7 +217,7 @@ get_app_paths(rel, AppDirs, URL) ->
 %%     Sub2 = "doc/index.html",
     lists:map(
       fun({App, AppPath}) -> 
-	      [AppName, VsnStr] = string:tokens(App, "-"),
+	      [AppName, VsnStr] = string:split(App, "-"),
 	      AppURL = URL ++ App,
 	      {AppName, VsnStr, AppPath, AppURL ++ "/" ++ Sub1}
       end, AppDirs).
@@ -536,9 +536,10 @@ subst_vsn([]) ->
 % in the sort but it doesn't matter in this case.
 
 vsncmp({Vsn1,_,_,_}, {Vsn2,_,_,_}) ->
-    L1 = [list_to_integer(N1) || N1 <- string:tokens(Vsn1, ".")],
-    L2 = [list_to_integer(N2) || N2 <- string:tokens(Vsn2, ".")],
-    L1 > L2.
+    vsn_key(Vsn1) > vsn_key(Vsn2).
+
+vsn_key(Vsn) ->
+    [list_to_integer(N) || N <- re:split(Vsn, "[.]|-emqx-", [{return, list}])].
 
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
