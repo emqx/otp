@@ -45,6 +45,9 @@
          consistency_after_add_replica_3_disc_only/1,
          disc_copy_replay/1,
          disc_copy_snapshot_failure/1,
+         disc_only_copy_rename_failure/1,
+         ram_copy_rename_failure/1,
+         ram_copy_write_failure/1,
          consistency_after_del_replica_2_ram/1,
          consistency_after_del_replica_2_disc/1,
          consistency_after_del_replica_2_disc_only/1,
@@ -140,7 +143,10 @@ groups() ->
        consistency_after_add_replica_3_disc,
        consistency_after_add_replica_3_disc_only,
        disc_copy_replay,
-       disc_copy_snapshot_failure]},
+       disc_copy_snapshot_failure,
+       disc_only_copy_rename_failure,
+       ram_copy_rename_failure,
+       ram_copy_write_failure]},
      {consistency_after_del_replica, [],
       [consistency_after_del_replica_2_ram,
        consistency_after_del_replica_2_disc,
@@ -537,26 +543,56 @@ disc_copy_replay(Config) when is_list(Config) ->
 
 disc_copy_snapshot_failure(suite) -> [];
 disc_copy_snapshot_failure(Config) when is_list(Config) ->
+    copy_file_failure(Config, ?FUNCTION_NAME, disc_copies, disc_copies, tab2dcd).
+
+disc_only_copy_rename_failure(suite) -> [];
+disc_only_copy_rename_failure(Config) when is_list(Config) ->
+    copy_file_failure(Config, ?FUNCTION_NAME, ram_copies, disc_only_copies, tab2dat).
+
+ram_copy_rename_failure(suite) -> [];
+ram_copy_rename_failure(Config) when is_list(Config) ->
+    copy_file_failure(Config, ?FUNCTION_NAME, ram_copies, ram_copies, tab2dcd).
+
+ram_copy_write_failure(suite) -> [];
+ram_copy_write_failure(Config) when is_list(Config) ->
+    copy_file_failure(Config, ?FUNCTION_NAME, ram_copies, ram_copies, tab2tmp).
+
+copy_file_failure(Config, Tab, Source, Target, PathFun) ->
     ?needs_disc(Config),
     [A, B] = Nodes = ?acquire_nodes(2, Config),
-    Tab = disc_copy_snapshot_failure,
-    ?match({atomic, ok}, mnesia:create_table(Tab, [{disc_copies, [A]}])),
-    Dcd = rpc:call(B, mnesia_lib, tab2dcd, [Tab]),
+    ?match({atomic, ok}, mnesia:create_table(Tab, [{Source, [A]}])),
+    ?match(ok, mnesia:dirty_write({Tab, 1, old})),
+    case Target of
+        ram_copies -> ?match({atomic, ok}, mnesia:dump_tables([Tab]));
+        _ -> ok
+    end,
+    Subscribers = mnesia_lib:val({Tab, subscribers}),
+    Path = rpc:call(B, mnesia_lib, PathFun, [Tab]),
     Tmp = rpc:call(B, mnesia_lib, tab2tmp, [Tab]),
-    ?match(ok, rpc:call(B, file, make_dir, [Dcd])),
+    ?match(ok, rpc:call(B, file, make_dir, [Path])),
     try
         ?match({aborted, {system_limit, Tab, {B, none_active}}},
-               mnesia:add_table_copy(Tab, B, disc_copies))
+               mnesia:add_table_copy(Tab, B, Target))
     after
-        ?match(ok, rpc:call(B, file, del_dir, [Dcd]))
+        ?match(ok, rpc:call(B, file, del_dir, [Path]))
     end,
     ?match([A], mnesia:table_info(Tab, active_replicas)),
     ?match({error, enoent}, rpc:call(B, file, read_file_info, [Tmp])),
     ?match(undefined, rpc:call(B, ets, info, [Tab])),
-    ?match([{A, disc_copies}], rpc:call(B, mnesia_lib, val, [{Tab, where_to_commit}])),
-    ?match({atomic, ok}, mnesia:add_table_copy(Tab, B, disc_copies)),
-    ?match(ok, mnesia:sync_dirty(fun() -> mnesia:write({Tab, 1, value}) end)),
-    ?match([{Tab, 1, value}], rpc:call(B, ets, lookup, [Tab, 1])),
+    ?match(undefined, rpc:call(B, dets, info, [Tab])),
+    ?match([{A, Source}], rpc:call(B, mnesia_lib, val, [{Tab, where_to_commit}])),
+    %% A write must get past the sender's table read lock without restarting B.
+    Write = fun() -> mnesia:write({Tab, 1, updated}) end,
+    {atomic, ok} = erpc:call(A, mnesia, transaction, [Write], 5000),
+    ?match([], mnesia_locker:get_held_locks(Tab)),
+    ?match(false, ets:info(Tab, safe_fixed)),
+    ?match(Subscribers, mnesia_lib:val({Tab, subscribers})),
+    ?match({atomic, ok}, mnesia:add_table_copy(Tab, B, Target)),
+    ?match(B, rpc:call(B, mnesia, table_info, [Tab, where_to_read])),
+    ?match([{Tab, 1, updated}], rpc:call(B, mnesia, dirty_read, [Tab, 1])),
+    SyncWrite = fun() -> mnesia:write({Tab, 2, value}) end,
+    ?match(ok, erpc:call(A, mnesia, sync_dirty, [SyncWrite], 5000)),
+    ?match([{Tab, 2, value}], rpc:call(B, mnesia, dirty_read, [Tab, 2])),
     ?verify_mnesia(Nodes, []).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%

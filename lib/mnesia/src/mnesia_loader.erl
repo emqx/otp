@@ -581,7 +581,9 @@ finish_copy(Storage,Tab,Cs,SenderPid,DatBin,OrigTabRec) ->
             Ref = monitor(process, SenderPid),
             subscr_receiver(TabRef, Cs#cstruct.record_name, Ref, OrigTabRec),
             maybe_dump_disc_copy(TabRef);
-        Error ->
+        {error, _} = Error ->
+            %% The sender is still waiting for a reply before it can clean up.
+            SenderPid ! {copier_done, node()},
             Error
     end,
     case Result of
@@ -700,12 +702,18 @@ handle_last({ram_copies, _Tab}, _Type, nobin) ->
 handle_last({ram_copies, Tab}, _Type, DatBin) ->
     case mnesia_monitor:use_dir() of
 	true ->
-	    mnesia_lib:lock_table(Tab),
 	    Tmp = mnesia_lib:tab2tmp(Tab),
-	    ok = file:write_file(Tmp, DatBin),
-	    ok = file:rename(Tmp, mnesia_lib:tab2dcd(Tab)),
-	    mnesia_lib:unlock_table(Tab),
-	    ok;
+	    mnesia_lib:lock_table(Tab),
+	    try
+		ok = file:write_file(Tmp, DatBin),
+		ok = file:rename(Tmp, mnesia_lib:tab2dcd(Tab))
+	    catch
+		error:{badmatch, {error, Reason}} ->
+		    file:delete(Tmp),
+		    {error, Reason}
+	    after
+		mnesia_lib:unlock_table(Tab)
+	    end;
 	false ->
 	    ok
     end;
