@@ -81,6 +81,7 @@
          updates_during_checkpoint_activation_3_ram/1,
          updates_during_checkpoint_activation_3_disc/1,
          updates_during_checkpoint_activation_3_disc_only/1,
+         checkpoint_with_rejected_votes/1,
          updates_during_checkpoint_iteration_2_ram/1,
          updates_during_checkpoint_iteration_2_disc/1,
          updates_during_checkpoint_iteration_2_disc_only/1,
@@ -188,7 +189,8 @@ groups() ->
        updates_during_checkpoint_activation_2_disc_only,
        updates_during_checkpoint_activation_3_ram,
        updates_during_checkpoint_activation_3_disc,
-       updates_during_checkpoint_activation_3_disc_only]},
+       updates_during_checkpoint_activation_3_disc_only,
+       checkpoint_with_rejected_votes]},
      {updates_during_checkpoint_iteration, [],
       [updates_during_checkpoint_iteration_2_ram,
        updates_during_checkpoint_iteration_2_disc,
@@ -918,6 +920,64 @@ consistency_after_rename_of_node(doc) ->
     ["Skipped because it is an unimportant case."].
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+checkpoint_with_rejected_votes(suite) -> [];
+checkpoint_with_rejected_votes(Config) when is_list(Config) ->
+    [B, A, C] = Nodes = ?acquire_nodes(3, Config),
+    Tab = blocked_copy,
+    Name = checkpoint_with_rejected_votes,
+    File = "rejected_votes.bup",
+    ?match({atomic, ok}, mnesia:create_table(Tab, [{ram_copies, [A, B]}])),
+    ?match({atomic, ok}, mnesia:create_table(backup_tab, [{ram_copies, Nodes}])),
+    Args = [{name, Name}, {max, [backup_tab]}, {ram_overrides_dump, true}],
+    Test = self(),
+    Write = fun() ->
+                    {_, Tid, _} = mnesia:get_activity_id(),
+                    Test ! {writing, Tid},
+                    mnesia:write({Tab, 1, value})
+            end,
+    ok = mnesia_tm:block_tab(Tab),
+    true = mnesia_controller:block_table(Tab),
+    try
+        %% Hold preparation on C until B has rejected the first vote.
+        ok = sys:suspend({mnesia_tm, C}),
+        Cp = erpc:send_request(B, mnesia, activate_checkpoint, [Args]),
+        wait_for_pending(B, fun(_) -> true end, 500),
+        ?match({aborted, nomore}, erpc:call(A, mnesia, transaction, [Write, [], 0], 5000)),
+        receive {writing, Tid1} -> ?match(aborted, mnesia_recover:outcome(Tid1, unclear))
+        after 5000 -> error(no_first_vote)
+        end,
+        %% Let the checkpoint collect the second transaction from A before B votes.
+        ok = sys:suspend(mnesia_tm),
+        Tx = erpc:send_request(A, mnesia, transaction, [Write, [], 0]),
+        receive {writing, Tid2} ->
+            wait_for_pending(A, fun(P) -> erpc:call(A, ets, member, [P, Tid2]) end, 500)
+        after 5000 -> error(no_second_vote)
+        end,
+        ok = sys:resume({mnesia_tm, C}),
+        ?match({ok, Name, _}, erpc:receive_response(Cp, 5000)),
+        ok = sys:resume(mnesia_tm),
+        ?match({aborted, nomore}, erpc:receive_response(Tx, 5000)),
+        ?match([], ets:lookup(Tab, 1)),
+        ?match(ok, erpc:call(B, mnesia, backup_checkpoint, [Name, File], 5000))
+    after
+        sys:resume(mnesia_tm),
+        sys:resume({mnesia_tm, C}),
+        mnesia_tm:unblock_tab(Tab),
+        mnesia:deactivate_checkpoint(Name),
+        file:delete(File)
+    end,
+    ?verify_mnesia(Nodes, []).
+
+wait_for_pending(Node, Check, N) when N > 0 ->
+    case lists:any(Check, erpc:call(Node, mnesia_lib, val, [pending_checkpoints])) of
+        true -> ok;
+        false -> timer:sleep(10), wait_for_pending(Node, Check, N - 1)
+    end;
+wait_for_pending(Node, _, 0) ->
+    error({no_pending_checkpoint, Node}).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 

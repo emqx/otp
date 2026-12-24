@@ -284,6 +284,9 @@ doit_loop(#state{coordinators=Coordinators,participants=Participants,supervisor=
                     State2 = State#state{participants = gb_trees:insert(Tid,P,Participants)},
                     doit_loop(State2);
                 true ->
+                    %% No participant will be registered to finish this transaction.
+                    mnesia_recover:note_decision(Tid, aborted),
+                    transaction_terminated(Tid),
                     reply(From, {vote_no, Tid, {bad_commit, node()}}, State)
             end;
 
