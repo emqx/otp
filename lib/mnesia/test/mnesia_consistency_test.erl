@@ -42,6 +42,8 @@
          consistency_after_add_replica_3_ram/1,
          consistency_after_add_replica_3_disc/1,
          consistency_after_add_replica_3_disc_only/1,
+         disc_copy_replay/1,
+         disc_copy_snapshot_failure/1,
          consistency_after_del_replica_2_ram/1,
          consistency_after_del_replica_2_disc/1,
          consistency_after_del_replica_2_disc_only/1,
@@ -133,7 +135,9 @@ groups() ->
        consistency_after_add_replica_2_disc_only,
        consistency_after_add_replica_3_ram,
        consistency_after_add_replica_3_disc,
-       consistency_after_add_replica_3_disc_only]},
+       consistency_after_add_replica_3_disc_only,
+       disc_copy_replay,
+       disc_copy_snapshot_failure]},
      {consistency_after_del_replica, [],
       [consistency_after_del_replica_2_ram,
        consistency_after_del_replica_2_disc,
@@ -464,6 +468,64 @@ consistency_after_add_replica(ReplicaType, NodeConfig, Config) ->
     mnesia_tpcb:stop(),
     ?match(ok, mnesia_tpcb:verify_tabs()),
     ?verify_mnesia(Nodes0, []).
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+disc_copy_replay(suite) -> [];
+disc_copy_replay(Config) when is_list(Config) ->
+    ?needs_disc(Config),
+    ?is_debug_compiled,
+    [A, B] = Nodes = ?acquire_nodes(2, Config),
+    Tab = disc_copy_replay,
+    ?match({atomic, ok}, mnesia:create_table(Tab, [{disc_copies, [A]}])),
+    ?match(ok, mnesia:dirty_write({Tab, 1, old})),
+    ?match(ok, mnesia:dirty_write({Tab, 2, old})),
+    %% The rows have been sent, but B is not yet a commit target.
+    Id = {mnesia_loader, after_send},
+    Update = fun(_, T) when T =:= Tab ->
+                     ok = mnesia:dirty_write({T, 1, updated}),
+                     ok = mnesia:dirty_delete(T, 2)
+             end,
+    ?activate_debug_fun(Id, Update, ok),
+    try
+        ?match({atomic, ok}, mnesia:add_table_copy(Tab, B, disc_copies))
+    after
+        ?deactivate_debug_fun(Id)
+    end,
+    Check = fun() ->
+                    ?match([{Tab, 1, updated}], rpc:call(B, ets, lookup, [Tab, 1])),
+                    ?match([], rpc:call(B, ets, lookup, [Tab, 2]))
+            end,
+    Check(),
+    ?match({atomic, ok}, mnesia:del_table_copy(Tab, A)),
+    mnesia_test_lib:stop_mnesia([B]),
+    ?match([], mnesia_test_lib:start_mnesia([B], [Tab])),
+    Check(),
+    ?verify_mnesia(Nodes, []).
+
+disc_copy_snapshot_failure(suite) -> [];
+disc_copy_snapshot_failure(Config) when is_list(Config) ->
+    ?needs_disc(Config),
+    [A, B] = Nodes = ?acquire_nodes(2, Config),
+    Tab = disc_copy_snapshot_failure,
+    ?match({atomic, ok}, mnesia:create_table(Tab, [{disc_copies, [A]}])),
+    Dcd = rpc:call(B, mnesia_lib, tab2dcd, [Tab]),
+    Tmp = rpc:call(B, mnesia_lib, tab2tmp, [Tab]),
+    ?match(ok, rpc:call(B, file, make_dir, [Dcd])),
+    try
+        ?match({aborted, {system_limit, Tab, {B, none_active}}},
+               mnesia:add_table_copy(Tab, B, disc_copies))
+    after
+        ?match(ok, rpc:call(B, file, del_dir, [Dcd]))
+    end,
+    ?match([A], mnesia:table_info(Tab, active_replicas)),
+    ?match({error, enoent}, rpc:call(B, file, read_file_info, [Tmp])),
+    ?match(undefined, rpc:call(B, ets, info, [Tab])),
+    ?match([{A, disc_copies}], rpc:call(B, mnesia_lib, val, [{Tab, where_to_commit}])),
+    ?match({atomic, ok}, mnesia:add_table_copy(Tab, B, disc_copies)),
+    ?match(ok, mnesia:sync_dirty(fun() -> mnesia:write({Tab, 1, value}) end)),
+    ?match([{Tab, 1, value}], rpc:call(B, ets, lookup, [Tab, 1])),
+    ?verify_mnesia(Nodes, []).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 

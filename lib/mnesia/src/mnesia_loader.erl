@@ -573,15 +573,19 @@ init_table(Tab, _, Fun, _DetsInfo,_) ->
 
 finish_copy(Storage,Tab,Cs,SenderPid,DatBin,OrigTabRec) ->
     TabRef = {Storage, Tab},
-    case handle_last(TabRef, Cs#cstruct.type, DatBin) of
-	ok ->
+    Result = case handle_last(TabRef, Cs#cstruct.type, DatBin) of
+        ok ->
             subscr_postprocess(TabRef, Cs#cstruct.record_name),
-	    %% OrigTabRec must not be the spawned tab-receiver
-	    %% due to old protocol.
-	    SenderPid ! {OrigTabRec, no_more},
+            %% Older senders expect the original receiver in the reply.
+            SenderPid ! {OrigTabRec, no_more},
             Ref = monitor(process, SenderPid),
-            %% and all remaining events
             subscr_receiver(TabRef, Cs#cstruct.record_name, Ref),
+            maybe_dump_disc_copy(TabRef);
+        Error ->
+            Error
+    end,
+    case Result of
+	ok ->
 	    mnesia_index:init_index(Tab, Storage),
 	    snmpify(Tab, Storage),
 	    mnesia_tm:unblock_tab(Tab),
@@ -649,16 +653,20 @@ handle_event(TabRef, delete_object, OldRec) ->
 handle_event(TabRef, clear_table, {_Tab, _Key}) ->
     db_match_erase(TabRef, '_').
 
-handle_last({disc_copies, Tab}, _Type, nobin) ->
-    Ret = mnesia_log:ets2dcd(Tab),
-    Fname = mnesia_lib:tab2dat(Tab),
-    case mnesia_lib:exists(Fname) of
-	true ->  %% Remove old .DAT files.
-	    file:delete(Fname);
-	false ->
-	    ok
-    end,
-    Ret;
+%% Subscription events only update ETS. Include them in the initial DCD
+%% before unblocking writes to the new replica.
+maybe_dump_disc_copy({disc_copies, Tab}) ->
+    try mnesia_log:ets2dcd(Tab) of
+        ok ->
+            file:delete(mnesia_lib:tab2dat(Tab)),
+            ok
+    catch
+        error:{badmatch, {error, Reason}} ->
+            file:delete(mnesia_lib:tab2tmp(Tab)),
+            {error, Reason}
+    end;
+maybe_dump_disc_copy(_) ->
+    ok.
 
 handle_last({disc_only_copies, Tab}, Type, nobin) ->
     mnesia_lib:dets_sync_close(Tab),
@@ -803,6 +811,7 @@ do_send_table(Pid, Tab, Storage, RemoteS, LoadReason) ->
             case prepare_copy(Pid, Tab, Storage, NeedLock) of
                 {atomic, ok} ->
                     send_more(Pid, 1, Chunk, Init(), Tab, Storage),
+                    ?eval_debug_fun({?MODULE, after_send}, Tab),
                     finish_copy(Pid, Tab, Storage, RemoteS, NeedLock);
                 Error ->
                     Error
