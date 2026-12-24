@@ -234,7 +234,6 @@ do_get_network_copy(Tab, Reason, Ns, Storage, Cs) ->
 		ok ->
 		    set({Tab, load_node}, Node),
 		    set({Tab, load_reason}, Reason),
-		    mnesia_controller:i_have_tab(Tab, Cs),
 		    dbg_out("Table ~tp copied from ~p to ~p~n", [Tab, Node, node()]),
 		    {loaded, ok};
 		Err = {error, _} when element(1, Reason) == dumper ->
@@ -304,7 +303,11 @@ init_receiver(Node, Tab,Storage,Cs,Reason) ->
 	    {atomic, {error,Result}} ->
 		fatal("Cannot create table ~tp: ~tp~n",
 		      [[Tab, Storage], Result]);
-	    {atomic,  Result} -> Result;
+            {atomic, ok} ->
+                mnesia_controller:i_have_tab(Tab, Cs),
+                ok;
+	    {atomic, Result} ->
+                Result;
 	    {aborted, nomore} -> restart;
 	    {aborted, _Reas} ->
 		verbose("Receiver failed on ~tp from ~p:~nReason: ~tp~n",
@@ -570,14 +573,23 @@ init_table(Tab, _, Fun, _DetsInfo,_) ->
 
 finish_copy(Storage,Tab,Cs,SenderPid,DatBin,OrigTabRec) ->
     TabRef = {Storage, Tab},
-    subscr_postprocess(TabRef, Cs#cstruct.record_name),
-    case handle_last(TabRef, Cs#cstruct.type, DatBin) of
+    Result = case handle_last(TabRef, Cs#cstruct.type, DatBin) of
+        ok ->
+            subscr_postprocess(TabRef, Cs#cstruct.record_name),
+            %% Older senders expect the original receiver in the reply.
+            SenderPid ! {OrigTabRec, no_more},
+            Ref = monitor(process, SenderPid),
+            subscr_receiver(TabRef, Cs#cstruct.record_name, Ref, OrigTabRec),
+            maybe_dump_disc_copy(TabRef);
+        {error, _} = Error ->
+            %% The sender is still waiting for a reply before it can clean up.
+            SenderPid ! {copier_done, node()},
+            Error
+    end,
+    case Result of
 	ok ->
 	    mnesia_index:init_index(Tab, Storage),
 	    snmpify(Tab, Storage),
-	    %% OrigTabRec must not be the spawned tab-receiver
-	    %% due to old protocol.
-	    SenderPid ! {OrigTabRec, no_more},
 	    mnesia_tm:unblock_tab(Tab),
 	    ok;
 	{error, Reason} ->
@@ -597,22 +609,29 @@ subscr_postprocess(TabRef, RecName) ->
 		    handle_subscr_event(Event, TabRef, RecName)
 		end, ok, SubscrCache),
 	    ets:delete(SubscrCache)
-    end,
-    % and all remaining events
-    subscr_receiver(TabRef, RecName).
+    end.
 
-subscr_receiver(TabRef = {_, Tab}, RecName) ->
+subscr_receiver(TabRef = {_, Tab}, RecName, Ref, OrigTabRec) ->
     receive
 	{mnesia_table_event, {_Op, Val, _Tid}} = Event
 	  when element(1, Val) =:= Tab; element(1, Val) =:= schema ->
 	    handle_subscr_event(Event, TabRef, RecName),
-	    subscr_receiver(TabRef, RecName);
+	    subscr_receiver(TabRef, RecName, Ref, OrigTabRec);
 
 	{'EXIT', Pid, Reason} ->
 	    handle_exit(Pid, Reason),
-	    subscr_receiver(TabRef, RecName)
-    after 0 ->
-	    ok
+	    subscr_receiver(TabRef, RecName, Ref, OrigTabRec);
+
+        {'DOWN', Ref, process, _, _} when OrigTabRec =/= self() ->
+            %% On restart, wait_on_load_complete/1 may still have events
+            %% to forward. It will forward this marker after those events.
+            ?eval_debug_fun({?MODULE, sender_down}, {Tab, OrigTabRec}),
+            OrigTabRec ! {flush_subscriptions, Ref},
+            subscr_receiver(TabRef, RecName, Ref, OrigTabRec);
+        {flush_subscriptions, Ref} ->
+            ok;
+        {'DOWN', Ref, process, _, _} ->
+            ok
     end.
 
 handle_subscr_event(Event, TabRef = {_, Tab}, RecName) ->
@@ -644,16 +663,20 @@ handle_event(TabRef, delete_object, OldRec) ->
 handle_event(TabRef, clear_table, {_Tab, _Key}) ->
     db_match_erase(TabRef, '_').
 
-handle_last({disc_copies, Tab}, _Type, nobin) ->
-    Ret = mnesia_log:ets2dcd(Tab),
-    Fname = mnesia_lib:tab2dat(Tab),
-    case mnesia_lib:exists(Fname) of
-	true ->  %% Remove old .DAT files.
-	    file:delete(Fname);
-	false ->
-	    ok
-    end,
-    Ret;
+%% Subscription events only update ETS. Include them in the initial DCD
+%% before unblocking writes to the new replica.
+maybe_dump_disc_copy({disc_copies, Tab}) ->
+    try mnesia_log:ets2dcd(Tab) of
+        ok ->
+            file:delete(mnesia_lib:tab2dat(Tab)),
+            ok
+    catch
+        error:{badmatch, {error, Reason}} ->
+            file:delete(mnesia_lib:tab2tmp(Tab)),
+            {error, Reason}
+    end;
+maybe_dump_disc_copy(_) ->
+    ok.
 
 handle_last({disc_only_copies, Tab}, Type, nobin) ->
     mnesia_lib:dets_sync_close(Tab),
@@ -679,12 +702,18 @@ handle_last({ram_copies, _Tab}, _Type, nobin) ->
 handle_last({ram_copies, Tab}, _Type, DatBin) ->
     case mnesia_monitor:use_dir() of
 	true ->
-	    mnesia_lib:lock_table(Tab),
 	    Tmp = mnesia_lib:tab2tmp(Tab),
-	    ok = file:write_file(Tmp, DatBin),
-	    ok = file:rename(Tmp, mnesia_lib:tab2dcd(Tab)),
-	    mnesia_lib:unlock_table(Tab),
-	    ok;
+	    mnesia_lib:lock_table(Tab),
+	    try
+		ok = file:write_file(Tmp, DatBin),
+		ok = file:rename(Tmp, mnesia_lib:tab2dcd(Tab))
+	    catch
+		error:{badmatch, {error, Reason}} ->
+		    file:delete(Tmp),
+		    {error, Reason}
+	    after
+		mnesia_lib:unlock_table(Tab)
+	    end;
 	false ->
 	    ok
     end;
@@ -798,6 +827,7 @@ do_send_table(Pid, Tab, Storage, RemoteS, LoadReason) ->
             case prepare_copy(Pid, Tab, Storage, NeedLock) of
                 {atomic, ok} ->
                     send_more(Pid, 1, Chunk, Init(), Tab, Storage),
+                    ?eval_debug_fun({?MODULE, after_send}, Tab),
                     finish_copy(Pid, Tab, Storage, RemoteS, NeedLock);
                 Error ->
                     Error
@@ -1038,12 +1068,15 @@ finish_copy(Pid, Tab, Storage, RemoteS, NeedLock) ->
                         mnesia_checkpoint:tm_add_copy(Tab, RecNode),
                         DatBin = dat2bin(Tab, ?catch_val({Tab, storage_type}), RemoteS),
                         Pid ! {self(), {no_more, DatBin}},
-                        cleanup_tab_copier(Pid, Storage, Tab),
                         receive
                             {Pid, no_more} -> % Dont bother about the spurious 'more' message
+                                %% Sync mnesia_tm (before unsubscribing)
+                                mnesia_tm:sync(),
+                                cleanup_tab_copier(Pid, Storage, Tab),
                                 no_more;
                             {copier_done, Node} ->
                                 verbose("Tab receiver ~tp crashed (more): ~p~n", [Tab, Node]),
+                                cleanup_tab_copier(Pid, Storage, Tab),
                                 receiver_died
                         end
                 end

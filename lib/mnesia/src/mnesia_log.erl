@@ -918,9 +918,12 @@ ets2dcd(Tab, Ftype) ->
     file:delete(TmpF),
     Log  = open_log({Tab, ets2dcd}, dcd_log_header(), TmpF, false),
     mnesia_lib:db_fixtable(ram_copies, Tab, true),
-    ok   = ets2dcd(mnesia_lib:db_init_chunk(ram_copies, Tab, 1000), Tab, Log),
-    mnesia_lib:db_fixtable(ram_copies, Tab, false),
-    close_log(Log),
+    try
+        ok = ets2dcd(mnesia_lib:db_init_chunk(ram_copies, Tab, 1000), Tab, Log)
+    after
+        mnesia_lib:db_fixtable(ram_copies, Tab, false),
+        close_log(Log)
+    end,
     ok = file:rename(TmpF, Fname),
     %% Remove old log data which is now in the new dcd.
     %% No one else should be accessing this file!

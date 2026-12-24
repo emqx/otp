@@ -104,7 +104,7 @@ get_app_paths(src, AppDirs, URL) ->
 	      VsnStr = 
 		  case file:read_file(VsnFile) of
 		      {ok, Bin} ->
-			  case re:run(Bin, ".*VSN\s*=\s*([0-9\.]+).*",[{capture,[1],list}]) of
+			  case re:run(Bin, ".*VSN\s*=\s*([0-9.]+(?:-emqx-[0-9]+)?)",[{capture,[1],list}]) of
 			      {match, [V]} ->
 				  V;
 			      nomatch ->
@@ -121,7 +121,7 @@ get_app_paths(rel, AppDirs, URL) ->
     Sub1 = "doc/html",
     lists:map(
       fun({App, AppPath}) -> 
-	      [AppName, VsnStr] = string:tokens(App, "-"),
+	      [AppName, VsnStr] = string:split(App, "-"),
 	      AppURL = URL ++ App,
 	      {AppName, VsnStr, AppPath ++ "/" ++ Sub1, AppURL ++ "/" ++ Sub1}
       end, AppDirs).

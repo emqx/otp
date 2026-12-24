@@ -4,7 +4,7 @@ set -e
 export MAKEFLAGS=-j$(getconf _NPROCESSORS_ONLN)
 
 if [ -z "$WXWIDGETS_VERSION" ]; then
-  WXWIDGETS_VERSION=3.1.5
+  WXWIDGETS_VERSION=3.2.8.1
 fi
 
 vsn=$WXWIDGETS_VERSION
@@ -18,11 +18,6 @@ cd wxWidgets
   --prefix=$PWD/release \
   --with-cocoa \
   --with-macosx-version-min=10.15 \
-  --with-libjpeg=builtin \
-  --with-libtiff=builtin \
-  --with-libpng=builtin \
-  --with-liblzma=builtin \
-  --with-zlib=builtin \
-  --with-expat=builtin
+  --with-libtiff=builtin
 make
 make install

@@ -14,6 +14,9 @@ ENV LC_ALL=C.UTF-8
 ENV INSTALL_LIBS="zlib1g-dev libncurses5-dev libssl-dev unixodbc-dev libgmp3-dev libwxgtk3.0-gtk3-dev libwxgtk-webview3.0-gtk3-dev libsctp-dev lksctp-tools"
 ENV CROSS_LIBS="zlib1g-dev libncurses5-dev libssl-dev unixodbc-dev libgmp3-dev libwxgtk3.0-gtk3-dev libsctp-dev lksctp-tools"
 
+# Bullseye packages have moved off the live Debian mirrors.
+RUN sed -i '/ bullseye/s|deb\.debian\.org|archive.debian.org|g' /etc/apt/sources.list
+
 ## See https://wiki.debian.org/Multiarch/HOWTO for details on how to install things
 ##
 ## 1. Install build-essential to get access to dpkg-architecture

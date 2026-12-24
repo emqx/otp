@@ -99,7 +99,7 @@ released_app_vsns([]) ->
 released_app_vsns([{AppVsn, Dir} | AVDirs]) ->
     try
         {ok, _} = file:read_file_info(filename:join([Dir, "doc", "html"])),
-        [App, Vsn] = string:tokens(AppVsn, "-"),
+        [App, Vsn] = string:split(AppVsn, "-"),
         VsnNumList = vsnstr_to_numlist(Vsn),
         [_Maj, _Min | _] = VsnNumList,
         [{{App, VsnNumList}, AppVsn} | released_app_vsns(AVDirs)]
@@ -118,7 +118,7 @@ latest_app_dirs(Release, RootDir, Dir) ->
                                        File = filename:join(Dir1, "vsn.mk"),
                                        case file:read_file(File) of
                                            {ok, Bin} ->
-                                               case re:run(Bin, ".*VSN\s*=\s*([0-9\.]+).*",[{capture,[1],list}]) of
+                                               case re:run(Bin, ".*VSN\s*=\s*([0-9.]+(?:-emqx-[0-9]+)?)",[{capture,[1],list}]) of
                                                    {match, [VsnStr]} ->
                                                        VsnNumList = vsnstr_to_numlist(VsnStr),
                                                        {{App, VsnNumList}, App++"-"++VsnStr};
@@ -178,8 +178,7 @@ is_app_dir({_Dir, DirPath}) ->
 %% We know:
 
 vsnstr_to_numlist(VsnStr) ->	    
-    lists:map(fun(NumStr) -> list_to_integer(NumStr) end,
-	      string:tokens(VsnStr, ".")).
+    [list_to_integer(N) || N <- re:split(VsnStr, "[.]|-emqx-", [{return, list}])].
 
 
      

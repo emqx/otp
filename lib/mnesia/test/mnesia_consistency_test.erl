@@ -34,6 +34,7 @@
          consistency_after_restart_2_ram/1,
          consistency_after_restart_2_disc/1,
          consistency_after_restart_2_disc_only/1,
+         restart_with_pending_event/1,
          consistency_after_dump_tables_1_ram/1,
          consistency_after_dump_tables_2_ram/1,
          consistency_after_add_replica_2_ram/1,
@@ -42,6 +43,11 @@
          consistency_after_add_replica_3_ram/1,
          consistency_after_add_replica_3_disc/1,
          consistency_after_add_replica_3_disc_only/1,
+         disc_copy_replay/1,
+         disc_copy_snapshot_failure/1,
+         disc_only_copy_rename_failure/1,
+         ram_copy_rename_failure/1,
+         ram_copy_write_failure/1,
          consistency_after_del_replica_2_ram/1,
          consistency_after_del_replica_2_disc/1,
          consistency_after_del_replica_2_disc_only/1,
@@ -78,6 +84,7 @@
          updates_during_checkpoint_activation_3_ram/1,
          updates_during_checkpoint_activation_3_disc/1,
          updates_during_checkpoint_activation_3_disc_only/1,
+         checkpoint_with_rejected_votes/1,
          updates_during_checkpoint_iteration_2_ram/1,
          updates_during_checkpoint_iteration_2_disc/1,
          updates_during_checkpoint_iteration_2_disc_only/1,
@@ -123,7 +130,8 @@ groups() ->
        consistency_after_restart_1_disc_only,
        consistency_after_restart_2_ram,
        consistency_after_restart_2_disc,
-       consistency_after_restart_2_disc_only]},
+       consistency_after_restart_2_disc_only,
+       restart_with_pending_event]},
      {consistency_after_dump_tables, [],
       [consistency_after_dump_tables_1_ram,
        consistency_after_dump_tables_2_ram]},
@@ -133,7 +141,12 @@ groups() ->
        consistency_after_add_replica_2_disc_only,
        consistency_after_add_replica_3_ram,
        consistency_after_add_replica_3_disc,
-       consistency_after_add_replica_3_disc_only]},
+       consistency_after_add_replica_3_disc_only,
+       disc_copy_replay,
+       disc_copy_snapshot_failure,
+       disc_only_copy_rename_failure,
+       ram_copy_rename_failure,
+       ram_copy_write_failure]},
      {consistency_after_del_replica, [],
       [consistency_after_del_replica_2_ram,
        consistency_after_del_replica_2_disc,
@@ -182,7 +195,8 @@ groups() ->
        updates_during_checkpoint_activation_2_disc_only,
        updates_during_checkpoint_activation_3_ram,
        updates_during_checkpoint_activation_3_disc,
-       updates_during_checkpoint_activation_3_disc_only]},
+       updates_during_checkpoint_activation_3_disc_only,
+       checkpoint_with_rejected_votes]},
      {updates_during_checkpoint_iteration, [],
       [updates_during_checkpoint_iteration_2_ram,
        updates_during_checkpoint_iteration_2_disc,
@@ -381,13 +395,41 @@ consistency_after_restart(ReplicaType, NodeConfig, Config) ->
     TpcbConfig = tpcb_config(ReplicaType, NodeConfig, Nodes, [Node1]),
     mnesia_tpcb:init(TpcbConfig),
     A ! fun () -> mnesia_tpcb:run(TpcbConfig) end,
-    timer:sleep(timer:seconds(10)),
+    timer:sleep(timer:seconds(3)),
     mnesia_test_lib:kill_mnesia([Node1]),
     %% Start and wait for tables to be loaded on all nodes
     timer:sleep(timer:seconds(3)),
     ?match([], mnesia_test_lib:start_mnesia(Nodes,[account,branch,teller, history])), 
     mnesia_tpcb:stop(),
     ?match(ok, mnesia_tpcb:verify_tabs()),
+    ?verify_mnesia(Nodes, []).
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+restart_with_pending_event(suite) -> [];
+restart_with_pending_event(Config) when is_list(Config) ->
+    ?is_debug_compiled,
+    [A, B] = Nodes = ?acquire_nodes(2, Config),
+    Tab = restart_with_pending_event,
+    ?match({atomic, ok}, mnesia:create_table(Tab, [{ram_copies, Nodes}])),
+    mnesia_test_lib:stop_mnesia([A]),
+    ?match(ok, rpc:call(B, mnesia, dirty_write, [{Tab, 1, old}])),
+    ?match(ok, rpc:call(B, mnesia, dirty_write, [{Tab, 2, keep}])),
+    %% Model a delete still in the original receiver's queue at sender exit.
+    Id = {mnesia_loader, sender_down},
+    Pending = fun(_, {T, Parent}) when T =:= Tab, Parent =/= self() ->
+                      Parent ! {mnesia_table_event, {delete, {T, 1}, {dirty, self()}}},
+                      ok
+              end,
+    ?activate_debug_fun(Id, Pending, ok),
+    try
+        ?match([], mnesia_test_lib:start_mnesia([A], [Tab]))
+    after
+        ?deactivate_debug_fun(Id)
+    end,
+    ?match(B, mnesia:table_info(Tab, load_node)),
+    ?match([], ets:lookup(Tab, 1)),
+    ?match([{Tab, 2, keep}], ets:lookup(Tab, 2)),
     ?verify_mnesia(Nodes, []).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -408,7 +450,7 @@ consistency_after_dump_tables(ReplicaType, NodeConfig, Config) ->
     TpcbConfig = tpcb_config(ReplicaType, NodeConfig, Nodes, []),
     mnesia_tpcb:init(TpcbConfig),
     A ! fun() -> mnesia_tpcb:run(TpcbConfig) end,
-    timer:sleep(timer:seconds(10)),
+    timer:sleep(timer:seconds(3)),
     ?match({atomic, ok}, rpc:call(Node1, mnesia, dump_tables,
                         [[branch, teller, account, history]])),
     mnesia_tpcb:stop(),
@@ -459,11 +501,99 @@ consistency_after_add_replica(ReplicaType, NodeConfig, Config) ->
     TpcbConfig = tpcb_config(ReplicaType, NodeConfig, Nodes, []),
     mnesia_tpcb:init(TpcbConfig),
     A ! fun () -> mnesia_tpcb:run(TpcbConfig) end,
-    timer:sleep(timer:seconds(10)),
+    timer:sleep(timer:seconds(2)),
     ?match({atomic, ok}, mnesia:add_table_copy(account, AddNode, ReplicaType)),
     mnesia_tpcb:stop(),
     ?match(ok, mnesia_tpcb:verify_tabs()),
     ?verify_mnesia(Nodes0, []).
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+disc_copy_replay(suite) -> [];
+disc_copy_replay(Config) when is_list(Config) ->
+    ?needs_disc(Config),
+    ?is_debug_compiled,
+    [A, B] = Nodes = ?acquire_nodes(2, Config),
+    Tab = disc_copy_replay,
+    ?match({atomic, ok}, mnesia:create_table(Tab, [{disc_copies, [A]}])),
+    ?match(ok, mnesia:dirty_write({Tab, 1, old})),
+    ?match(ok, mnesia:dirty_write({Tab, 2, old})),
+    %% The rows have been sent, but B is not yet a commit target.
+    Id = {mnesia_loader, after_send},
+    Update = fun(_, T) when T =:= Tab ->
+                     ok = mnesia:dirty_write({T, 1, updated}),
+                     ok = mnesia:dirty_delete(T, 2)
+             end,
+    ?activate_debug_fun(Id, Update, ok),
+    try
+        ?match({atomic, ok}, mnesia:add_table_copy(Tab, B, disc_copies))
+    after
+        ?deactivate_debug_fun(Id)
+    end,
+    Check = fun() ->
+                    ?match([{Tab, 1, updated}], rpc:call(B, ets, lookup, [Tab, 1])),
+                    ?match([], rpc:call(B, ets, lookup, [Tab, 2]))
+            end,
+    Check(),
+    ?match({atomic, ok}, mnesia:del_table_copy(Tab, A)),
+    mnesia_test_lib:stop_mnesia([B]),
+    ?match([], mnesia_test_lib:start_mnesia([B], [Tab])),
+    Check(),
+    ?verify_mnesia(Nodes, []).
+
+disc_copy_snapshot_failure(suite) -> [];
+disc_copy_snapshot_failure(Config) when is_list(Config) ->
+    copy_file_failure(Config, ?FUNCTION_NAME, disc_copies, disc_copies, tab2dcd).
+
+disc_only_copy_rename_failure(suite) -> [];
+disc_only_copy_rename_failure(Config) when is_list(Config) ->
+    copy_file_failure(Config, ?FUNCTION_NAME, ram_copies, disc_only_copies, tab2dat).
+
+ram_copy_rename_failure(suite) -> [];
+ram_copy_rename_failure(Config) when is_list(Config) ->
+    copy_file_failure(Config, ?FUNCTION_NAME, ram_copies, ram_copies, tab2dcd).
+
+ram_copy_write_failure(suite) -> [];
+ram_copy_write_failure(Config) when is_list(Config) ->
+    copy_file_failure(Config, ?FUNCTION_NAME, ram_copies, ram_copies, tab2tmp).
+
+copy_file_failure(Config, Tab, Source, Target, PathFun) ->
+    ?needs_disc(Config),
+    [A, B] = Nodes = ?acquire_nodes(2, Config),
+    ?match({atomic, ok}, mnesia:create_table(Tab, [{Source, [A]}])),
+    ?match(ok, mnesia:dirty_write({Tab, 1, old})),
+    case Target of
+        ram_copies -> ?match({atomic, ok}, mnesia:dump_tables([Tab]));
+        _ -> ok
+    end,
+    Subscribers = mnesia_lib:val({Tab, subscribers}),
+    Path = rpc:call(B, mnesia_lib, PathFun, [Tab]),
+    Tmp = rpc:call(B, mnesia_lib, tab2tmp, [Tab]),
+    ?match(ok, rpc:call(B, file, make_dir, [Path])),
+    try
+        ?match({aborted, {system_limit, Tab, {B, none_active}}},
+               mnesia:add_table_copy(Tab, B, Target))
+    after
+        ?match(ok, rpc:call(B, file, del_dir, [Path]))
+    end,
+    ?match([A], mnesia:table_info(Tab, active_replicas)),
+    ?match({error, enoent}, rpc:call(B, file, read_file_info, [Tmp])),
+    ?match(undefined, rpc:call(B, ets, info, [Tab])),
+    ?match(undefined, rpc:call(B, dets, info, [Tab])),
+    ?match([{A, Source}], rpc:call(B, mnesia_lib, val, [{Tab, where_to_commit}])),
+    %% A write must get past the sender's table read lock without restarting B.
+    Write = fun() -> mnesia:write({Tab, 1, updated}) end,
+    {atomic, ok} = erpc:call(A, mnesia, transaction, [Write], 5000),
+    ?match([], mnesia_locker:get_held_locks(Tab)),
+    ?match(false, ets:info(Tab, safe_fixed)),
+    ?match(Subscribers, mnesia_lib:val({Tab, subscribers})),
+    ?match({atomic, ok}, mnesia:add_table_copy(Tab, B, Target)),
+    ?match(B, rpc:call(B, mnesia, table_info, [Tab, where_to_read])),
+    ?match([{Tab, 1, updated}], rpc:call(B, mnesia, dirty_read, [Tab, 1])),
+    SyncWrite = fun() -> mnesia:write({Tab, 2, value}) end,
+    ?match(ok, erpc:call(A, mnesia, sync_dirty, [SyncWrite], 5000)),
+    ?match([{Tab, 2, value}], rpc:call(B, mnesia, dirty_read, [Tab, 2])),
+    ?verify_mnesia(Nodes, []).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
@@ -501,7 +631,7 @@ consistency_after_del_replica(ReplicaType, NodeConfig, Config) ->
     TpcbConfig = tpcb_config(ReplicaType, NodeConfig, Nodes, []),
     mnesia_tpcb:init(TpcbConfig),
     A ! fun () -> mnesia_tpcb:run(TpcbConfig) end,
-    timer:sleep(timer:seconds(10)),
+    timer:sleep(timer:seconds(3)),
     ?match({atomic, ok}, mnesia:del_table_copy(account, Node2)),
     mnesia_tpcb:stop(),
     ?match(ok, mnesia_tpcb:verify_tabs()),
@@ -543,7 +673,7 @@ consistency_after_move_replica(ReplicaType, NodeConfig, Config) ->
     TpcbConfig = tpcb_config(ReplicaType, NodeConfig, Nodes -- [Node2], []),
     mnesia_tpcb:init(TpcbConfig),
     A ! fun () -> mnesia_tpcb:run(TpcbConfig) end,
-    timer:sleep(timer:seconds(10)),
+    timer:sleep(timer:seconds(3)),
     ?match({atomic, ok}, mnesia:move_table_copy(account, Node1, Node2)),    
     ?log("First move completed from node ~p to ~p ~n", [Node1, Node2]),
     ?match({atomic, ok}, mnesia:move_table_copy(account, Node2, Node1)),
@@ -638,7 +768,7 @@ consistency_after_fallback_3_disc_only(Config) when is_list(Config) ->
 consistency_after_fallback(ReplicaType, NodeConfig, Config) ->
     put(mnesia_test_verbose, true),
     %%?verbose("Starting consistency_after_fallback2 at ~p~n", [self()]),
-    Delay = 5,
+    Delay = 3,
     Nodes = ?acquire_nodes(NodeConfig, [{tc_timeout, timer:minutes(10)} | Config]),
     Node1 = hd(Nodes),
     %%?verbose("Mnesia info: ~p~n", [mnesia:info()]),
@@ -829,6 +959,64 @@ consistency_after_rename_of_node(doc) ->
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
+checkpoint_with_rejected_votes(suite) -> [];
+checkpoint_with_rejected_votes(Config) when is_list(Config) ->
+    [B, A, C] = Nodes = ?acquire_nodes(3, Config),
+    Tab = blocked_copy,
+    Name = checkpoint_with_rejected_votes,
+    File = "rejected_votes.bup",
+    ?match({atomic, ok}, mnesia:create_table(Tab, [{ram_copies, [A, B]}])),
+    ?match({atomic, ok}, mnesia:create_table(backup_tab, [{ram_copies, Nodes}])),
+    Args = [{name, Name}, {max, [backup_tab]}, {ram_overrides_dump, true}],
+    Test = self(),
+    Write = fun() ->
+                    {_, Tid, _} = mnesia:get_activity_id(),
+                    Test ! {writing, Tid},
+                    mnesia:write({Tab, 1, value})
+            end,
+    ok = mnesia_tm:block_tab(Tab),
+    true = mnesia_controller:block_table(Tab),
+    try
+        %% Hold preparation on C until B has rejected the first vote.
+        ok = sys:suspend({mnesia_tm, C}),
+        Cp = erpc:send_request(B, mnesia, activate_checkpoint, [Args]),
+        wait_for_pending(B, fun(_) -> true end, 500),
+        ?match({aborted, nomore}, erpc:call(A, mnesia, transaction, [Write, [], 0], 5000)),
+        receive {writing, Tid1} -> ?match(aborted, mnesia_recover:outcome(Tid1, unclear))
+        after 5000 -> error(no_first_vote)
+        end,
+        %% Let the checkpoint collect the second transaction from A before B votes.
+        ok = sys:suspend(mnesia_tm),
+        Tx = erpc:send_request(A, mnesia, transaction, [Write, [], 0]),
+        receive {writing, Tid2} ->
+            wait_for_pending(A, fun(P) -> erpc:call(A, ets, member, [P, Tid2]) end, 500)
+        after 5000 -> error(no_second_vote)
+        end,
+        ok = sys:resume({mnesia_tm, C}),
+        ?match({ok, Name, _}, erpc:receive_response(Cp, 5000)),
+        ok = sys:resume(mnesia_tm),
+        ?match({aborted, nomore}, erpc:receive_response(Tx, 5000)),
+        ?match([], ets:lookup(Tab, 1)),
+        ?match(ok, erpc:call(B, mnesia, backup_checkpoint, [Name, File], 5000))
+    after
+        sys:resume(mnesia_tm),
+        sys:resume({mnesia_tm, C}),
+        mnesia_tm:unblock_tab(Tab),
+        mnesia:deactivate_checkpoint(Name),
+        file:delete(File)
+    end,
+    ?verify_mnesia(Nodes, []).
+
+wait_for_pending(Node, Check, N) when N > 0 ->
+    case lists:any(Check, erpc:call(Node, mnesia_lib, val, [pending_checkpoints])) of
+        true -> ok;
+        false -> timer:sleep(10), wait_for_pending(Node, Check, N - 1)
+    end;
+wait_for_pending(Node, _, 0) ->
+    error({no_pending_checkpoint, Node}).
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
 updates_during_checkpoint_activation_1_ram(suite) -> [];
 updates_during_checkpoint_activation_1_ram(Config) when is_list(Config) ->
     updates_during_checkpoint_activation(ram_copies, 1, Config).
@@ -867,7 +1055,7 @@ updates_during_checkpoint_activation_3_disc_only(Config) when is_list(Config) ->
 
 updates_during_checkpoint_activation(ReplicaType,NodeConfig,Config) ->
     %%?verbose("updates_during_checkpoint_activation2 at ~p~n", [self()]),
-    Delay = 5,
+    Delay = 2,
     Nodes = ?acquire_nodes(NodeConfig, Config),
     Node1 = hd(Nodes),
     %%?verbose("Mnesia info: ~p~n", [mnesia:info()]),
@@ -922,7 +1110,7 @@ updates_during_checkpoint_iteration_2_disc_only(Config) when is_list(Config) ->
 
 updates_during_checkpoint_iteration(ReplicaType,NodeConfig,Config) ->
    %?verbose("updates_during_checkpoint_iteration2 at ~p~n", [self()]),
-    Delay = 5,
+    Delay = 2,
     Nodes = ?acquire_nodes(NodeConfig, Config),
     Node1 = hd(Nodes),
    %?verbose("Mnesia info: ~p~n", [mnesia:info()]),
