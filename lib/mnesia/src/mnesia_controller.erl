@@ -63,6 +63,7 @@
 	 get_remote_cstructs/0,  % new function
 	 get_cstructs/0,         % old function
 	 sync_and_block_table_whereabouts/4,
+	 sync_table_whereabouts/4,
 	 sync_del_table_copy_whereabouts/2,
 	 block_table/1,
 	 unblock_table/1,
@@ -749,6 +750,8 @@ handle_call({add_active_replica, [Tab, ToNode, RemoteS, AccessMode], From},
 	    Res = case ?catch_val({Tab, cstruct}) of
 		      {'EXIT', _} ->  %% Tab deleted
 			  deleted;
+		      Cs when node(From) == ToNode ->
+			  confirm_replica(Tab, ToNode, Cs);
 		      _ ->
 			  add_active_replica(Tab, ToNode, RemoteS, AccessMode)
 		  end,
@@ -1200,13 +1203,13 @@ handle_info(Done = #loader_done{worker_pid=WPid, table_name=Tab}, State0) ->
 			%% Local node needs to perform user_sync_tab/1
 			Ns = val({current, db_nodes}),
 			abcast(Ns, {i_have_tab, Tab, node()});
-		    Tab == schema ->
+		    Tab == schema; Done#loader_done.needs_sync == false ->
 			ignore;
 		    true ->
-			%% Local node needs to perform user_sync_tab/1
+			%% A replica may have restarted after the sender announced
+			%% our copy, while it was still loading here.
 			Ns = val({current, db_nodes}),
-			AlreadyKnows = val({Tab, active_replicas}),
-			abcast(Ns -- AlreadyKnows, {i_have_tab, Tab, node()})
+			abcast(Ns -- [node()], {i_have_tab, Tab, node()})
 		end,
 		%% Optional user sync
 		case Done#loader_done.needs_sync of
@@ -1512,17 +1515,25 @@ orphan_tables([Tab | Tabs], Node, Ns, Local, Remote) ->
 orphan_tables([], _, _, LocalOrphans, RemoteMasters) ->
     {LocalOrphans, RemoteMasters}.
 
-node_has_tabs([Tab | Tabs], Node, State) when Node /= node() ->
-    State2 =
-	try update_whereabouts(Tab, Node, State) of
-	    State1 = #state{} -> State1
-	catch exit:R -> %% Tab was just deleted?
-		case ?catch_val({Tab, cstruct}) of
-		    {'EXIT', _} -> State; % yes
-		    _ ->  erlang:error(R)
-		end
-	end,
-    node_has_tabs(Tabs, Node, State2);
+node_has_tabs([Tab | Tabs], Node, State0) when Node /= node() ->
+    State = try
+                case ?catch_val({Tab, cstruct}) of
+                    {'EXIT', _} -> State0;
+                    Cs ->
+                        case mnesia_lib:cs_to_storage_type(Node, Cs) of
+                            unknown ->   %% handle_early_msgs may come with obsolete
+                                State0;  %% information, if irrelevant ignore it.
+                            _ ->
+                                #state{} = update_whereabouts(Tab, Node, State0)
+                        end
+                end
+            catch exit:R:ST -> %% Tab was just deleted?
+                    case ?catch_val({Tab, cstruct}) of
+                        {'EXIT', _} -> State0; % yes
+                        _ ->  erlang:error({R, ST})
+                    end
+            end,
+    node_has_tabs(Tabs, Node, State);
 node_has_tabs([Tab | Tabs], Node, State) ->
     user_sync_tab(Tab),
     node_has_tabs(Tabs, Node, State);
@@ -1854,6 +1865,31 @@ sync_and_block_table_whereabouts(Tab, ToNode, RemoteS, AccessMode) when Tab /= s
     [remote_call(Node, add_active_replica, [Tab, ToNode, RemoteS, AccessMode]) ||
 	Node <- [ToNode | Ns]],
     ok.
+
+sync_table_whereabouts(Tab, Sender, Storage, AccessMode) ->
+    %% A later receiver can miss this round as well. Tell it that writes
+    %% can already be queued here, even while local reads are unavailable.
+    set({Tab, copy_handoff}, true),
+    Peers = val({current, db_nodes}) -- [node(), Sender],
+    Args = [Tab, node(), Storage, AccessMode],
+    {Replies, _} = multicall(Peers, {add_active_replica, Args, self()}),
+    Active = val({Tab, active_replicas}),
+    [call({add_active_replica, [Tab, N, S, AccessMode], self()}) ||
+        {write_target, N, S} <- Replies, not lists:member(N, Active)],
+    ok.
+
+confirm_replica(Tab, Node, Cs) ->
+    case mnesia_lib:cs_to_storage_type(Node, Cs) of
+        unknown ->
+            ignore;
+        Storage ->
+            add_active_replica(Tab, Node, Storage, Cs#cstruct.access_mode),
+            case ets:member(mnesia_gvar, {Tab, copy_handoff}) orelse
+                 val({Tab, where_to_read}) == node() of
+                true -> {write_target, node(), val({Tab, storage_type})};
+                false -> ignore
+            end
+    end.
 
 sync_del_table_copy_whereabouts(Tab, ToNode) when Tab /= schema ->
     Current = val({current, db_nodes}),
