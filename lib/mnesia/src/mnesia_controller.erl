@@ -63,6 +63,7 @@
 	 get_remote_cstructs/0,  % new function
 	 get_cstructs/0,         % old function
 	 sync_and_block_table_whereabouts/4,
+	 sync_table_whereabouts/4,
 	 sync_del_table_copy_whereabouts/2,
 	 block_table/1,
 	 unblock_table/1,
@@ -749,6 +750,8 @@ handle_call({add_active_replica, [Tab, ToNode, RemoteS, AccessMode], From},
 	    Res = case ?catch_val({Tab, cstruct}) of
 		      {'EXIT', _} ->  %% Tab deleted
 			  deleted;
+		      Cs when node(From) == ToNode ->
+			  confirm_replica(Tab, ToNode, Cs);
 		      _ ->
 			  add_active_replica(Tab, ToNode, RemoteS, AccessMode)
 		  end,
@@ -1862,6 +1865,31 @@ sync_and_block_table_whereabouts(Tab, ToNode, RemoteS, AccessMode) when Tab /= s
     [remote_call(Node, add_active_replica, [Tab, ToNode, RemoteS, AccessMode]) ||
 	Node <- [ToNode | Ns]],
     ok.
+
+sync_table_whereabouts(Tab, Sender, Storage, AccessMode) ->
+    %% A later receiver can miss this round as well. Tell it that writes
+    %% can already be queued here, even while local reads are unavailable.
+    set({Tab, copy_handoff}, true),
+    Peers = val({current, db_nodes}) -- [node(), Sender],
+    Args = [Tab, node(), Storage, AccessMode],
+    {Replies, _} = multicall(Peers, {add_active_replica, Args, self()}),
+    Active = val({Tab, active_replicas}),
+    [call({add_active_replica, [Tab, N, S, AccessMode], self()}) ||
+        {write_target, N, S} <- Replies, not lists:member(N, Active)],
+    ok.
+
+confirm_replica(Tab, Node, Cs) ->
+    case mnesia_lib:cs_to_storage_type(Node, Cs) of
+        unknown ->
+            ignore;
+        Storage ->
+            add_active_replica(Tab, Node, Storage, Cs#cstruct.access_mode),
+            case ets:member(mnesia_gvar, {Tab, copy_handoff}) orelse
+                 val({Tab, where_to_read}) == node() of
+                true -> {write_target, node(), val({Tab, storage_type})};
+                false -> ignore
+            end
+    end.
 
 sync_del_table_copy_whereabouts(Tab, ToNode) when Tab /= schema ->
     Current = val({current, db_nodes}),

@@ -267,6 +267,13 @@ init_receiver(Node, Tab, Storage, Cs, Reas={dumper,{add_table_copy, Tid}}) ->
 	    Else
     end;
 init_receiver(Node, Tab,Storage,Cs,Reason) ->
+    try
+        load_replica(Node, Tab, Storage, Cs, Reason)
+    after
+        mnesia_lib:unset({Tab, copy_handoff})
+    end.
+
+load_replica(Node, Tab, Storage, Cs, Reason) ->
     Load =
 	fun() ->
                 %% {protocol, Node} = {8,5} or less
@@ -628,6 +635,15 @@ finish_copy(Storage,Tab,Cs,SenderPid,DatBin,OrigTabRec) ->
     Result = case handle_last(TabRef, Cs#cstruct.type, DatBin) of
         ok ->
             subscr_postprocess(TabRef, Cs#cstruct.record_name),
+            %% A peer may have restarted since the sender registered this copy.
+            %% Restore its write target before the sender stops forwarding events.
+            case OrigTabRec =/= self() of
+                true ->
+                    ?eval_debug_fun({?MODULE, before_ack}, {Tab, OrigTabRec}),
+                    mnesia_controller:sync_table_whereabouts(
+                        Tab, node(SenderPid), Storage, Cs#cstruct.access_mode);
+                false -> ok
+            end,
             %% Older senders expect the original receiver in the reply.
             SenderPid ! {OrigTabRec, no_more},
             Ref = monitor(process, SenderPid),
@@ -774,6 +790,7 @@ handle_last(_Storage, _Type, nobin) ->
     ok.
 
 down(Tab, Storage) ->
+    mnesia_lib:unset({Tab, copy_handoff}),
     case Storage of
 	ram_copies ->
 	    ?SAFE(?ets_delete_table(Tab));
