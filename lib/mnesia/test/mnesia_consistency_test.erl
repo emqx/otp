@@ -35,6 +35,8 @@
          consistency_after_restart_2_disc/1,
          consistency_after_restart_2_disc_only/1,
          restart_with_pending_event/1,
+         restart_during_replica_load/1,
+         stale_replica_announcement/1,
          consistency_after_dump_tables_1_ram/1,
          consistency_after_dump_tables_2_ram/1,
          consistency_after_add_replica_2_ram/1,
@@ -131,7 +133,9 @@ groups() ->
        consistency_after_restart_2_ram,
        consistency_after_restart_2_disc,
        consistency_after_restart_2_disc_only,
-       restart_with_pending_event]},
+       restart_with_pending_event,
+       restart_during_replica_load,
+       stale_replica_announcement]},
      {consistency_after_dump_tables, [],
       [consistency_after_dump_tables_1_ram,
        consistency_after_dump_tables_2_ram]},
@@ -431,6 +435,67 @@ restart_with_pending_event(Config) when is_list(Config) ->
     ?match([], ets:lookup(Tab, 1)),
     ?match([{Tab, 2, keep}], ets:lookup(Tab, 2)),
     ?verify_mnesia(Nodes, []).
+
+stale_replica_announcement(suite) -> [];
+stale_replica_announcement(Config) when is_list(Config) ->
+    [A, B] = Nodes = ?acquire_nodes(2, Config),
+    Tab = ?FUNCTION_NAME,
+    ?match({atomic, ok}, mnesia:create_table(Tab, [{ram_copies, [A]}])),
+    gen_server:cast(mnesia_controller, {i_have_tab, Tab, B}),
+    _ = sys:get_state(mnesia_controller),
+    ?match([A], mnesia:table_info(Tab, active_replicas)),
+    ?match([A], mnesia:table_info(Tab, where_to_write)),
+    ?match([{A, ram_copies}], mnesia:table_info(Tab, where_to_commit)),
+    ?verify_mnesia(Nodes, []).
+
+restart_during_replica_load(suite) -> [];
+restart_during_replica_load(Config) when is_list(Config) ->
+    ?is_debug_compiled,
+    [A, B, C] = Nodes = ?acquire_nodes(3, Config),
+    Tab = ?FUNCTION_NAME,
+    ?match({atomic, ok}, mnesia:create_table(Tab, [{ram_copies, Nodes}])),
+    mnesia_test_lib:stop_mnesia([A]),
+    ?match(ok, mnesia:set_master_nodes(Tab, [B])),
+    %% C restarts after the sender has gone, before A is readable.
+    Id = {mnesia_loader, sender_down},
+    Test = self(),
+    Pause = fun(_, {T, _}) when T =:= Tab ->
+                    Test ! {paused, self()},
+                    receive resume -> ok after 30000 -> timeout end
+            end,
+    ?activate_debug_fun(Id, Pause, ok),
+    try
+        ?match(ok, mnesia:start()),
+        receive
+            {paused, Loader} ->
+                try
+                    mnesia_test_lib:stop_mnesia([C]),
+                    ?match(ok, rpc:call(C, mnesia, start, [])),
+                    ?match(ok, rpc:call(C, mnesia, wait_for_tables, [[Tab], 5000])),
+                    ?match(nowhere, mnesia:table_info(Tab, where_to_read)),
+                    ?match([], Nodes -- mnesia:table_info(Tab, active_replicas)),
+                    ?match([A], Nodes -- rpc:call(C, mnesia, table_info, [Tab, active_replicas]))
+                after
+                    Loader ! resume
+                end
+        after 10000 -> error(copy_not_paused)
+        end,
+        ?match(ok, mnesia:wait_for_tables([Tab], 10000))
+    after
+        ?deactivate_debug_fun(Id)
+    end,
+    wait_for_replica(C, Tab, A, 500),
+    ?match(ok, rpc:call(C, mnesia, sync_dirty, [fun() -> mnesia:write({Tab, 1, new}) end])),
+    ?match([{Tab, 1, new}], ets:lookup(Tab, 1)),
+    ?verify_mnesia(Nodes, []).
+
+wait_for_replica(Node, Tab, Replica, N) when N > 0 ->
+    case lists:member(Replica, rpc:call(Node, mnesia, table_info, [Tab, active_replicas])) of
+        true -> ok;
+        false -> timer:sleep(10), wait_for_replica(Node, Tab, Replica, N - 1)
+    end;
+wait_for_replica(Node, Tab, Replica, 0) ->
+    error({missing_replica, Node, Tab, Replica}).
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 

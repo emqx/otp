@@ -1200,13 +1200,13 @@ handle_info(Done = #loader_done{worker_pid=WPid, table_name=Tab}, State0) ->
 			%% Local node needs to perform user_sync_tab/1
 			Ns = val({current, db_nodes}),
 			abcast(Ns, {i_have_tab, Tab, node()});
-		    Tab == schema ->
+		    Tab == schema; Done#loader_done.needs_sync == false ->
 			ignore;
 		    true ->
-			%% Local node needs to perform user_sync_tab/1
+			%% A replica may have restarted after the sender announced
+			%% our copy, while it was still loading here.
 			Ns = val({current, db_nodes}),
-			AlreadyKnows = val({Tab, active_replicas}),
-			abcast(Ns -- AlreadyKnows, {i_have_tab, Tab, node()})
+			abcast(Ns -- [node()], {i_have_tab, Tab, node()})
 		end,
 		%% Optional user sync
 		case Done#loader_done.needs_sync of
