@@ -78,6 +78,7 @@ MODULES= \
 	code_b_test \
 	code_coverage_SUITE \
 	disk_log_SUITE \
+	dist_cluster_secret_SUITE \
 	erl_boot_server_SUITE \
 	erl_distribution_SUITE \
 	erl_distribution_wb_SUITE \

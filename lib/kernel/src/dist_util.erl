@@ -220,7 +220,9 @@ handshake_other_started(#hs_data{request_type=ReqType,
     Node = HSData2#hs_data.other_node,
     Cookie = auth:get_cookie(Node),
     ChallengeA = gen_challenge(),
-    send_challenge(HSData2, ChallengeA),
+    ClusterSecret = cluster_secret(HSData2),
+    send_challenge(HSData2, ChallengeA,
+                   cluster_secret_challenge(ClusterSecret)),
     reset_timer(HSData2#hs_data.timer),
     HSData3 = recv_complement(HSData2),
     check_dflags(HSData3, EDF),
@@ -228,12 +230,20 @@ handshake_other_started(#hs_data{request_type=ReqType,
                                HSData3#hs_data.other_flags),
     HSData4 = HSData3#hs_data{this_flags = ChosenFlags,
                               other_flags = ChosenFlags},
-    ChallengeB = recv_challenge_reply(HSData4, ChallengeA, Cookie),
+    Digest =
+        case ClusterSecret of
+            disabled ->
+                ChallengeB = recv_challenge_reply(HSData4, ChallengeA, Cookie),
+                gen_digest(ChallengeB, Cookie);
+            _ ->
+                recv_cluster_secret_reply(HSData4, ClusterSecret, Cookie,
+                                          ChallengeA)
+        end,
     case AcceptedPending of
         up_pending -> wait_pending(HSData4);
         _ -> continue
     end,
-    send_challenge_ack(HSData4, gen_digest(ChallengeB, Cookie)),
+    send_challenge_ack(HSData4, Digest),
     ?debug({dist_util, self(), accept_connection, Node}),
     connection(HSData4);
 
@@ -448,7 +458,7 @@ handshake_we_started(#hs_data{request_type=ReqType,
                                require_flags = ReqFlgs},
     send_name(HSData),
     HSData1 = recv_status(HSData),
-    {PreOtherFlags0, ChallengeA, Creation} = recv_challenge(HSData1),
+    {PreOtherFlags0, ChallengeA, Creation, Residue} = recv_challenge(HSData1),
     PreOtherFlags = expand_mandatory_25_flag(PreOtherFlags0),
     ChosenFlags = adjust_flags(PreThisFlags, PreOtherFlags),
     HSData2 = HSData1#hs_data{this_flags = ChosenFlags,
@@ -458,10 +468,17 @@ handshake_we_started(#hs_data{request_type=ReqType,
     check_dflags(HSData2, EDF),
     ChallengeB = gen_challenge(),
     Cookie = auth:get_cookie(Node),
-    send_challenge_reply(HSData2, ChallengeB,
-                         gen_digest(ChallengeA, Cookie)),
-    reset_timer(HSData2#hs_data.timer),
-    recv_challenge_ack(HSData2, ChallengeB, Cookie),
+    case cluster_secret(HSData2) of
+        disabled ->
+            no_cluster_secret_challenge(HSData2, Residue),
+            send_challenge_reply(HSData2, ChallengeB,
+                                 gen_digest(ChallengeA, Cookie)),
+            reset_timer(HSData2#hs_data.timer),
+            recv_challenge_ack(HSData2, ChallengeB, Cookie);
+        ClusterSecret ->
+            cluster_secret_reply(HSData2, ClusterSecret, Cookie,
+                                 ChallengeA, Residue, ChallengeB)
+    end,
     connection(HSData2);
 
 handshake_we_started(OldHsData) when element(1,OldHsData) =:= hs_data ->
@@ -700,7 +717,7 @@ to_binary(List) when is_list(List) ->
 send_challenge(#hs_data{socket = Socket, this_node = Node, 
 			this_flags = ThisFlags,
 			f_send = FSend},
-	       Challenge ) ->
+	       Challenge, Residue) ->
     %% Reply with new 'N' message
     Creation = erts_internal:get_creation(),
     NodeName = atom_to_binary(Node, latin1),
@@ -709,7 +726,7 @@ send_challenge(#hs_data{socket = Socket, this_node = Node,
            [Challenge,Creation]),
     to_port(FSend, Socket,
             [<<$N,ThisFlags:64, Challenge:32, Creation:32, NameLen:16>>,
-             NodeName]).
+             NodeName, Residue]).
 
 send_challenge_reply(#hs_data{socket = Socket, f_send = FSend}, 
 		     Challenge, Digest) ->
@@ -928,7 +945,7 @@ recv_challenge_new(#hs_data{other_node=Node},
     <<Challenge:32>> = <<Ch3,Ch2,Ch1,Ch0>>,
     <<Creation:32>> = <<Cr3,Cr2,Cr1,Cr0>>,
     <<NameLen:16>> = <<NL1,NL0>>,
-    {Ns, _Residue} =
+    {Ns, Residue} =
         try
             lists:split(NameLen, Rest)
         catch
@@ -940,7 +957,7 @@ recv_challenge_new(#hs_data{other_node=Node},
 
     try list_to_existing_atom(Ns) of
         Node ->
-            {Flags, Challenge, Creation};
+            {Flags, Challenge, Creation, Residue};
         _ ->
             ?shutdown2(no_node, {recv_challenge_failed, no_node, Ns})
     catch
@@ -1018,6 +1035,178 @@ recv_challenge_ack(#hs_data{socket = Socket, f_recv = FRecv,
 	    ?shutdown2(
                {NodeB, Socket}, {recv_challenge_ack_failed, Other})
     end.
+
+%% --------------------------------------------------------------
+%% The cluster secret
+%%
+%% When the Kernel parameter dist_cluster_secret is set, a node makes
+%% and checks the challenge reply and the challenge ack in another
+%% way. The messages are the same five, in the same order:
+%%
+%%   dialer                                             acceptor
+%%     | ---- $N, name ----------------------------------> |
+%%     | <--- $s, status --------------------------------- |
+%%     | <--- $N, Challenge, name, $k, Version, Nonce ---- |
+%%     | ---- $r, Challenge, Nonce, Response ------------> |
+%%     | <--- $a, Response ------------------------------- |
+%%
+%% The dialer is the node that set up the connection. A nonce and a
+%% response are 32 bytes each. The acceptor puts its nonce after its
+%% name in the challenge message. A response is there in place of the
+%% MD5 digest of the cookie. It is an HMAC-SHA-256 with the secret as
+%% key over the role of the node that makes it, the names of both
+%% nodes, the cookie and the challenges of both nodes, see
+%% dist_cluster_auth:response/7. The challenge of a node is its
+%% 32-bit challenge and its nonce. The 32 bits alone repeat too soon.
+%%
+%% The parameter is not negotiated, so a peer cannot switch it off. A
+%% node that uses a secret and a node that does not use one cannot
+%% connect to each other: the reply and the ack have another size. As
+%% with a wrong cookie, the handshake fails before any of the two
+%% nodes has the connection up.
+%% --------------------------------------------------------------
+
+-define(CLUSTER_SECRET_VERSION, 1).
+%% Size of a nonce and of a response
+-define(CLUSTER_SECRET_SIZE, 32).
+
+%% The secret, and the nonce of this node for this handshake.
+cluster_secret(HSData) ->
+    case dist_cluster_auth:secret() of
+        disabled ->
+            disabled;
+        {ok, Secret} ->
+            {Secret, dist_cluster_auth:nonce()};
+        {error, invalid} ->
+            cluster_secret_failed(HSData, invalid_secret)
+    end.
+
+%% What the acceptor puts after its name in the challenge message.
+cluster_secret_challenge(disabled) ->
+    [];
+cluster_secret_challenge({_Secret, Nonce}) ->
+    [$k, ?CLUSTER_SECRET_VERSION, Nonce].
+
+%% For a dialer that does not use a secret. The acceptor does not
+%% accept the digest of the cookie when it uses one.
+no_cluster_secret_challenge(HSData, [$k, _Version | Nonce])
+  when length(Nonce) =:= ?CLUSTER_SECRET_SIZE ->
+    cluster_secret_failed(HSData, not_used);
+no_cluster_secret_challenge(_HSData, _Residue) ->
+    ok.
+
+%% The dialer sends the challenge reply and checks the challenge ack.
+cluster_secret_reply(#hs_data{this_node = Dialer,
+                              other_node = Acceptor,
+                              socket = Socket,
+                              f_recv = FRecv} = HSData,
+                     {Secret, DialerNonce}, Cookie,
+                     ChallengeA, Residue, ChallengeB) ->
+    AcceptorNonce =
+        case Residue of
+            [$k, ?CLUSTER_SECRET_VERSION | Nonce]
+              when length(Nonce) =:= ?CLUSTER_SECRET_SIZE ->
+                list_to_binary(Nonce);
+            [$k, Version | Nonce]
+              when length(Nonce) =:= ?CLUSTER_SECRET_SIZE ->
+                cluster_secret_failed(HSData, {bad_version, Version});
+            _ ->
+                cluster_secret_failed(HSData, no_challenge)
+        end,
+    AcceptorChallenge = <<ChallengeA:32, AcceptorNonce/binary>>,
+    DialerChallenge = <<ChallengeB:32, DialerNonce/binary>>,
+    Reply = dist_cluster_auth:response(
+              Secret, dialer, Dialer, Acceptor, Cookie,
+              AcceptorChallenge, DialerChallenge),
+    send_challenge_reply(HSData, ChallengeB, [DialerNonce, Reply]),
+    reset_timer(HSData#hs_data.timer),
+    case FRecv(Socket, 0, infinity) of
+        {ok, [$a | Ack]} when length(Ack) =:= ?CLUSTER_SECRET_SIZE ->
+            case dist_cluster_auth:is_response(
+                   Secret, acceptor, Dialer, Acceptor, Cookie,
+                   AcceptorChallenge, DialerChallenge,
+                   list_to_binary(Ack)) of
+                true ->
+                    ok;
+                false ->
+                    cluster_secret_failed(HSData, bad_ack)
+            end;
+        {ok, _} ->
+            cluster_secret_failed(HSData, no_ack);
+        {error, Reason} ->
+            cluster_secret_failed(HSData, {no_ack, Reason})
+    end.
+
+%% The acceptor checks the challenge reply. Returns its response for
+%% the challenge ack.
+recv_cluster_secret_reply(#hs_data{this_node = Acceptor,
+                                   other_node = Dialer,
+                                   socket = Socket,
+                                   f_recv = FRecv} = HSData,
+                          {Secret, AcceptorNonce}, Cookie, ChallengeA) ->
+    case FRecv(Socket, 0, infinity) of
+        {ok, [$r, CB3, CB2, CB1, CB0 | Rest]}
+          when length(Rest) =:= 2 * ?CLUSTER_SECRET_SIZE ->
+            <<DialerNonce:?CLUSTER_SECRET_SIZE/binary, Reply/binary>> =
+                list_to_binary(Rest),
+            AcceptorChallenge = <<ChallengeA:32, AcceptorNonce/binary>>,
+            DialerChallenge = <<CB3, CB2, CB1, CB0, DialerNonce/binary>>,
+            case dist_cluster_auth:is_response(
+                   Secret, dialer, Dialer, Acceptor, Cookie,
+                   AcceptorChallenge, DialerChallenge, Reply) of
+                true ->
+                    dist_cluster_auth:response(
+                      Secret, acceptor, Dialer, Acceptor, Cookie,
+                      AcceptorChallenge, DialerChallenge);
+                false ->
+                    cluster_secret_failed(HSData, bad_reply)
+            end;
+        {ok, _} ->
+            cluster_secret_failed(HSData, no_reply);
+        {error, Reason} ->
+            cluster_secret_failed(HSData, {no_reply, Reason})
+    end.
+
+-spec cluster_secret_failed(#hs_data{}, term()) -> no_return().
+cluster_secret_failed(#hs_data{other_node = Node,
+                               other_started = OtherStarted},
+                      Reason) ->
+    {Dir, How} = case OtherStarted of
+                     true -> {"from", "rejected"};
+                     _ -> {"to", "cancelled"}
+                 end,
+    error_msg("** Connection attempt ~s node ~w ~s. ~s. **~n",
+              [Dir, Node, How, cluster_secret_error(Reason)]),
+    ?shutdown2(Node, {cluster_secret_failed, Reason}).
+
+cluster_secret_error(invalid_secret) ->
+    "The value of dist_cluster_secret on this node is invalid";
+cluster_secret_error(not_used) ->
+    "It uses a cluster secret, this node does not";
+cluster_secret_error(no_challenge) ->
+    "It does not use a cluster secret";
+cluster_secret_error({bad_version, Version}) ->
+    io_lib:format("Unknown cluster secret version ~w", [Version]);
+cluster_secret_error(bad_reply) ->
+    "Invalid challenge reply."
+        " The cluster secret or the cookie is not the same";
+cluster_secret_error(bad_ack) ->
+    "Invalid challenge ack."
+        " The cluster secret or the cookie is not the same";
+cluster_secret_error(no_reply) ->
+    "Its challenge reply is not made with a cluster secret";
+cluster_secret_error(no_ack) ->
+    "Its challenge ack is not made with a cluster secret";
+cluster_secret_error({no_reply, Reason}) ->
+    %% The dialer gave up. One cause is that it does not use a cluster
+    %% secret.
+    io_lib:format("No challenge reply (~w)."
+                  " See also the log of the other node", [Reason]);
+cluster_secret_error({no_ack, Reason}) ->
+    %% The usual cause is that the acceptor rejected the challenge
+    %% reply.
+    io_lib:format("No challenge ack (~w). The other node can have"
+                  " rejected the challenge reply, see its log", [Reason]).
 
 recv_status(
   #hs_data{

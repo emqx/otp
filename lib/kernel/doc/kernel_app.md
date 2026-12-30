@@ -140,6 +140,42 @@ For more information about configuration parameters, see file
     node. If a node goes down, it must thereafter be explicitly connected. See
     `m:net_kernel`.
 
+- **`dist_cluster_secret = Secret`{: #dist_cluster_secret }** - A secret that
+  another node must know, in addition to the cookie, to set up a distribution
+  connection with this node. `Secret` is a binary, or a string with characters
+  up to 255, of at least 16 bytes. By default the parameter is not set. The
+  values `undefined`, `""` and `<<>>` also mean that it is not set. It is an
+  addition of the EMQX fork of Erlang/OTP.
+
+  When the parameter is set to a secret, the node makes and checks the
+  challenge reply and the challenge ack of the distribution handshake with
+  HMAC-SHA-256 and the secret as key, and not with the MD5 digest of the
+  cookie. The handshake has the same number of messages, see
+  [Cluster Secret](`e:erts:erl_dist_protocol.md#cluster_secret`) in the ERTS
+  User's Guide. A response covers the cookie, the names of both nodes and a
+  nonce of each node. So the secret and the cookie must both be the same on
+  the two nodes, and a response cannot be used for another connection.
+
+  - Set the same value on every node that is to connect, also on a node that
+    connects for a short time only, such as a remote shell. A node with the
+    parameter and a node without it cannot connect to each other. The same
+    holds for two nodes with different values. The connection attempt fails at
+    once. The node that finds the difference logs the reason. The other node
+    can log only that the connection was closed, so look at the logs of both
+    nodes.
+  - Use a long random value, for example the output of
+    `openssl rand -base64 32`. Someone who sees a handshake can test guesses of
+    a short or common value.
+  - Any other value that cannot be used, for example a value of 1 to 15 bytes,
+    is an error. The node then refuses every connection.
+  - The parameter is read at each connection setup. A change applies to new
+    connections. Connections that are up stay up.
+  - Nodes that use Erl_Interface or Jinterface, `erl_call` included, cannot
+    connect to a node that has the parameter set.
+  - It does not protect the traffic. Someone who can change the traffic between
+    two nodes can take over a connection after the handshake. To prevent that,
+    see [Using SSL for Erlang Distribution](`e:ssl:ssl_distribution.md`).
+
 - **`epmd_module = module()`{: #epmd_module }** - Configures the module
   responsible for communication with [epmd](`e:erts:epmd_cmd.md`). If this parameter
   is undefined, it defaults to `erl_epmd`.
