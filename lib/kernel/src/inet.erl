@@ -1283,6 +1283,14 @@ The following options are available:
     - `fcgi` - Fast CGI
     - `tpkt` - TPKT format \[RFC1006]
     - `mqtt` - MQTT packet \[mqtt-v5.0\] / \[mqtt-v3.1.1\]
+
+      An invalid packet is reported with the reason
+      `{invalid_packet, Header}` instead of `emsgsize`. `Header` is a binary
+      with the rejected MQTT fixed header: the 1 to 5 bytes that were
+      inspected, and no payload. The header is malformed if its packet type
+      is the reserved value `0`, or if its Remaining Length field is longer
+      than four bytes. Otherwise the packet is longer than `packet_size`.
+
     - `line` - Line mode, a packet is a line-terminated with newline, lines
       longer than the receive buffer are truncated
 

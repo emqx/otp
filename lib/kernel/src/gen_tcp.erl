@@ -557,6 +557,8 @@ is specified in the `Options` list.
 - **`{tcp_closed, Socket}`** - The socket was closed.
 
 - **`{tcp_error, Socket, Reason}`** A socket error occurred.
+  For a socket with option `{packet, mqtt}`, `Reason` is
+  `{invalid_packet, Header}` for an invalid packet, see `inet:setopts/2`.
 
 #### Passive mode
 
@@ -1006,7 +1008,7 @@ send(S, Packet) when is_port(S) ->
       Socket :: socket(),
       Length :: non_neg_integer(),
       Packet :: string() | binary() | HttpPacket,
-      Reason :: closed | inet:posix(),
+      Reason :: closed | inet:posix() | {invalid_packet, Header :: binary()},
       HttpPacket :: term().
 
 recv(?module_socket(GenTcpMod, _) = S, Length) when is_atom(GenTcpMod) ->
@@ -1024,6 +1026,10 @@ Receive a packet, from a socket in _passive mode_.
 
 A closed socket is indicated by the return value `{error, closed}`.
 If the socket is not in passive mode, the return value is `{error, einval}`.
+
+A socket with option `{packet, mqtt}` returns
+`{error, {invalid_packet, Header}}` for an invalid packet,
+see `inet:setopts/2`.
 
 Argument `Length` is only meaningful when the socket is in `raw` mode and
 denotes the number of bytes to read.  If `Length` is `0`, all available
@@ -1046,7 +1052,8 @@ and could return errors such as `{error, ealready}`.
       Length :: non_neg_integer(),
       Timeout :: timeout(),
       Packet :: string() | binary() | HttpPacket,
-      Reason :: closed | timeout | inet:posix(),
+      Reason :: closed | timeout | inet:posix() |
+                {invalid_packet, Header :: binary()},
       HttpPacket :: term().
 
 recv(?module_socket(GenTcpMod, _) = S, Length, Time) when is_atom(GenTcpMod) ->
