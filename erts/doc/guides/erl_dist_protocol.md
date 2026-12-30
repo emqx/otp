@@ -678,6 +678,83 @@ DiB == gen_digest(ChA, ICA)?
  CLOSE
 ```
 
+[](){: #cluster_secret }
+
+### Cluster Secret
+
+This is an addition of the EMQX fork of Erlang/OTP.
+
+When the Kernel configuration parameter
+[`dist_cluster_secret`](`e:kernel:kernel_app.md#dist_cluster_secret`) is set to
+a secret, a node makes and checks the challenge reply and the challenge ack in
+another way: with HMAC-SHA-256 and the secret as key, and not with the MD5
+digest of the cookie. The handshake has the same messages in the same order as
+described above. Three of them have other contents:
+
+- **4) `send_challenge`** - `B` adds a nonce after its name, in the place where
+  a node accepts extra data:
+
+  | 1     | 8       | 4           | 4          | 2      | Nlen   | 1     | 1         | 32      |
+  | ----- | ------- | ----------- | ---------- | ------ | ------ | ----- | --------- | ------- |
+  | `'N'` | `Flags` | `Challenge` | `Creation` | `Nlen` | `Name` | `'k'` | `Version` | `Nonce` |
+
+  _Table: The challenge message with a cluster secret_
+
+  `Version` is 1.
+
+- **5) `send_challenge_reply`** - `A` adds a nonce of its own. A response is
+  there in place of the digest:
+
+  | 1     | 4           | 32      | 32         |
+  | ----- | ----------- | ------- | ---------- |
+  | `'r'` | `Challenge` | `Nonce` | `Response` |
+
+  _Table: The challenge_reply message with a cluster secret_
+
+- **6) `send_challenge_ack`** - A response is there in place of the digest:
+
+  | 1     | 32         |
+  | ----- | ---------- |
+  | `'a'` | `Response` |
+
+  _Table: The challenge_ack message with a cluster secret_
+
+A `Nonce` is 32 bytes that the node has not used before. The 32-bit
+`Challenge` alone repeats too soon. In what follows, the challenge of a node is
+its `Challenge` and its `Nonce` after each other, 36 bytes.
+
+A `Response` is the HMAC-SHA-256 with the secret as key over the following
+fields, in this order. Each field has its size in bytes in front of it, as a
+32-bit big endian integer:
+
+- The text `emqx-otp-dist-cluster-secret-v1`.
+- The text `dialer` in the response of `A`, and the text `acceptor` in the
+  response of `B`.
+- The node name of `A` in UTF-8. When `B` gives `A` its name in the status
+  message, this is that name.
+- The node name of `B` in UTF-8.
+- The cookie in UTF-8.
+- The challenge of `B`.
+- The challenge of `A`.
+
+A node must therefore know both the secret and the cookie to make a response.
+A response is of no use in the other direction, between two other nodes or in
+another handshake.
+
+The use of the secret is not negotiated, so the other node cannot switch it off.
+A node that uses a secret and a node that does not use one cannot connect to
+each other. As with a wrong cookie, the handshake fails before any of the two
+nodes has the connection up:
+
+- When `A` uses a secret and the challenge message of `B` has no nonce, `A`
+  closes the connection. It sends no challenge reply.
+- When `B` uses a secret and the challenge reply of `A` has no response of the
+  right size, or a wrong response, `B` closes the connection. It sends no
+  challenge ack.
+- When `A` does not use a secret and the challenge message of `B` has a nonce,
+  `A` closes the connection, because `B` does not accept the digest of the
+  cookie.
+
 [](){: #dflags }
 
 ### Distribution Flags

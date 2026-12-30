@@ -66,6 +66,7 @@ MODULES = \
 	disk_log_server \
 	disk_log_sup \
 	dist_ac \
+	dist_cluster_auth \
 	dist_util \
 	erl_boot_server \
 	erl_compile_server \
